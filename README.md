@@ -25,8 +25,8 @@ sont en français.)*
 
 ## What it does
 
-An object sits on the table. The camera finds it, a homography turns its pixels
-into millimetres in the arm's frame, inverse kinematics computes the joint
+An object sits on the table. The camera finds it, its calibrated model turns the
+pixel into a position in the arm's frame at the object's height, inverse kinematics computes the joint
 angles, and a 50 Hz control loop brings the gripper onto it without a single
 jolt. On command, the jaws rotate perpendicular to the object and close on it.
 
@@ -69,7 +69,7 @@ materiel/        the arm, real or simulated
 vision/          the eyes
   camera.py        camera access, shared by everything else
   detection.py     colour tracking, position AND orientation
-  etalonnage_camera.py  hand-eye calibration
+  etalonnage_3d.py  automatic hand-eye calibration, 3D camera model
 
 apps/            applications
   suivi.py         tracks a target live, grasps it on command
@@ -118,11 +118,12 @@ mode that the library silently picks for 720p output. Forcing the full-sensor
 mode widens the field of view by **a factor of 1.5 in each direction** — which
 fixed a framing problem without touching the camera.
 
-**An error measured honestly.** Hand-eye calibration reports 6.5 mm reprojection
-error, but that figure is measured on the very points used to fit it.
-Cross-validation gives **9.8 mm**, and that is the number that counts. More
-importantly, the parallax from an object sitting 3 cm below the calibrated plane
-is **27 to 30 mm** — three times the calibration error itself.
+**An error measured honestly.** The first calibration, a hand-clicked
+homography, reported 6.5 mm of error, but on the very points used to fit it;
+cross-validation gave **9.8 mm**. And the parallax from an object 3 cm below the
+calibrated plane was **27 to 30 mm**. The 3D camera model that replaced it,
+collected automatically over 69 poses, gives a **2.5 mm** cross-validated median
+(90 % of points under 7 mm), whatever the object's height.
 
 ---
 
@@ -130,24 +131,25 @@ is **27 to 30 mm** — three times the calibration error itself.
 
 The camera says "object at pixel (712, 383)"; the arm works in metres. The usual
 way to bridge the two is to print a checkerboard. Here, **the arm is its own
-calibration target**: the gripper is driven to positions the model knows
-exactly, a photograph is taken at each, and the gripper is clicked in every
-image.
+calibration target**: a green marker is stuck to the tip of one jaw, the arm
+walks it through a 3D grid, and at each pose the joint angles actually read
+from the servos are recorded alongside the marker's position in the image.
+Some sixty poses in about ten minutes, unattended.
 
 This is actually preferable to a printed target: that would give you the
 camera ↔ target relationship, which still has to be tied back to the arm,
 whereas this measures the camera ↔ arm relationship directly.
 
-Since the objects to be grasped all rest on the table, the transformation sought
-is a homography, fitted with RANSAC so that a missed click is discarded rather
-than allowed to drag the result.
+From this comes a full camera model — focal length, optical centre, position
+and orientation in the arm's frame — plus the marker's position on the gripper,
+which therefore never had to be measured. A pixel becomes a ray, intersected
+with the plane at the object's height: parallax disappears.
 
 ```bash
-python -m vision.etalonnage_camera cadrage    # does the work area fit in frame?
-python -m vision.etalonnage_camera capturer   # the arm walks a grid
-python -m vision.etalonnage_camera pointer    # click the gripper in each image
-python -m vision.etalonnage_camera ajuster    # homography + error
-python -m vision.etalonnage_camera viser --aller   # click a spot, the arm goes
+python -m vision.etalonnage_3d cadrage    # does the work area fit in frame?
+python -m vision.etalonnage_3d capturer   # the arm walks a 3D grid
+python -m vision.etalonnage_3d ajuster    # model + cross-validated error
+python -m apps.suivi --couleur rouge --hauteur 0.10   # object 10 cm tall
 ```
 
 ---
@@ -200,11 +202,11 @@ cannot do.
 
 Stated plainly, because they decide what works and what does not.
 
-- **The homography holds for one plane only.** A pixel denotes a ray, not a
-  point; it is the calibrated plane that resolves the ambiguity. An object
-  higher or lower is located off to the side, in proportion to that offset.
-  Escaping this would take two cameras, a depth sensor, or calibration at two
-  heights.
+- **The object's height must be known.** With a single camera a pixel denotes
+  a ray, not a point; the height given by `--hauteur` resolves the ambiguity.
+  A wrong height shifts the estimated position.
+- **The arm sags under its own weight.** The loop drives commanded angles, and
+  the real arm stops up to 1.5 cm lower depending on posture.
 - **The simulation ignores physics.** No gravity, no contact, no torque: it
   validates geometry and logic, never safety. A trajectory validated in
   simulation can pass straight through the table.
@@ -220,7 +222,8 @@ Stated plainly, because they decide what works and what does not.
 
 ## Next
 
-- Calibration at two heights, to locate an object whatever its thickness
+- Visual servoing at the end of the approach: correct the gripper ↔ object
+  offset directly in the image, using the gripper's marker
 - Learned detection instead of colour thresholding
 - A fully autonomous grasp sequence, from spotting to placing
 

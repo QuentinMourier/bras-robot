@@ -24,8 +24,8 @@ du protocole série et de l'URDF officiel, pour comprendre chaque maillon.
 
 ## Ce que ça fait
 
-Un objet est posé sur la table. La caméra le repère, l'homographie convertit ses
-pixels en millimètres dans le repère du bras, la cinématique inverse calcule les
+Un objet est posé sur la table. La caméra le repère, son modèle étalonné convertit
+le pixel en position dans le repère du bras, à la hauteur de l'objet, la cinématique inverse calcule les
 angles, et une boucle d'asservissement à 50 Hz amène la pince dessus sans
 à-coup. Sur commande, les mors s'orientent perpendiculairement à l'objet et le
 saisissent.
@@ -70,7 +70,7 @@ materiel/        le bras, réel ou simulé
 vision/          les yeux
   camera.py        accès caméra, partagé par tout le reste
   detection.py     repérage par couleur, position ET orientation
-  etalonnage_camera.py  étalonnage œil-main
+  etalonnage_3d.py  étalonnage œil-main automatique, modèle de caméra 3D
 
 apps/            les applications
   suivi.py         suit une cible en direct, la saisit sur commande
@@ -121,11 +121,13 @@ forçant le mode pleine surface, le champ de vision gagne **un facteur 1,5 dans
 chaque direction** — ce qui a résolu un problème de cadrage sans toucher à la
 caméra.
 
-**Une erreur mesurée honnêtement.** L'étalonnage œil-main affiche 6,5 mm
-d'erreur de reprojection, mais ce chiffre est mesuré sur les points qui ont servi
-à l'ajustement. Une validation croisée donne **9,8 mm**, et c'est celui-là qui
-compte. Plus important encore, la parallaxe due à un objet 3 cm plus bas que le
-plan étalonné vaut **27 à 30 mm** — trois fois l'erreur d'étalonnage.
+**Une erreur mesurée honnêtement.** Le premier étalonnage, une homographie
+pointée à la main, affichait 6,5 mm d'erreur, mais sur les points mêmes qui
+avaient servi à l'ajuster ; en validation croisée, c'était **9,8 mm**. Et la
+parallaxe d'un objet 3 cm plus bas que le plan étalonné valait **27 à 30 mm**.
+Le modèle de caméra 3D qui l'a remplacé, relevé automatiquement sur 69 poses,
+donne **2,5 mm** de médiane en validation croisée (90 % des points sous 7 mm),
+quelle que soit la hauteur de l'objet.
 
 ---
 
@@ -133,23 +135,25 @@ plan étalonné vaut **27 à 30 mm** — trois fois l'erreur d'étalonnage.
 
 La caméra dit « objet au pixel (712, 383) », le bras va en mètres. Pour relier
 les deux, la méthode habituelle est d'imprimer un damier. Ici, **le bras est sa
-propre mire** : on amène la pince à des positions que le modèle connaît
-exactement, on photographie, et on pointe la pince dans chaque image.
+propre mire** : une pastille verte est collée au bout d'un mors, le bras la
+promène sur une grille en 3D, et à chaque pose on relève les angles réellement
+lus sur les servos et la position de la pastille dans l'image. Une soixantaine
+de poses en une dizaine de minutes, sans intervention.
 
 C'est même préférable à une mire : celle-ci donne la relation caméra ↔ mire,
 qu'il reste à relier au bras, alors qu'on mesure ici directement la relation
 caméra ↔ bras.
 
-Les objets à saisir reposant tous sur la table, la transformation cherchée est
-une homographie, ajustée par RANSAC pour qu'un pointage manqué soit écarté
-plutôt que de tirer le résultat.
+On en tire un modèle de caméra complet — focale, centre optique, position et
+orientation dans le repère du bras — et la position de la pastille sur la
+pince, qu'il n'a donc pas fallu mesurer. Un pixel devient un rayon, coupé avec
+le plan de la hauteur de l'objet : la parallaxe disparaît.
 
 ```bash
-python -m vision.etalonnage_camera cadrage    # la zone tient-elle dans le champ ?
-python -m vision.etalonnage_camera capturer   # le bras parcourt une grille
-python -m vision.etalonnage_camera pointer    # on pointe la pince
-python -m vision.etalonnage_camera ajuster    # homographie + erreur
-python -m vision.etalonnage_camera viser --aller   # on clique, le bras y va
+python -m vision.etalonnage_3d cadrage    # la zone tient-elle dans le champ ?
+python -m vision.etalonnage_3d capturer   # le bras parcourt une grille 3D
+python -m vision.etalonnage_3d ajuster    # modèle + erreur en validation croisée
+python -m apps.suivi --couleur rouge --hauteur 0.10   # objet à 10 cm de haut
 ```
 
 ---
@@ -203,11 +207,11 @@ simulation ne sait pas faire.
 Dites franchement, parce qu'elles décident de ce qui marche et de ce qui ne
 marche pas.
 
-- **L'homographie ne vaut que pour un plan.** Un pixel désigne un rayon, pas un
-  point : c'est le plan étalonné qui lève l'ambiguïté. Un objet plus haut ou
-  plus bas est localisé à côté, proportionnellement à son écart. S'en affranchir
-  demanderait deux caméras, un capteur de profondeur, ou un étalonnage à deux
-  hauteurs.
+- **La hauteur de l'objet doit être connue.** Avec une seule caméra, un pixel
+  désigne un rayon, pas un point : c'est la hauteur donnée par `--hauteur` qui
+  lève l'ambiguïté. Une hauteur fausse décale la position estimée.
+- **Le bras s'affaisse sous son poids.** La boucle pilote des angles commandés,
+  et le bras réel s'arrête jusqu'à 1,5 cm plus bas selon la posture.
 - **La simulation ignore la physique.** Ni gravité, ni contact, ni couple : elle
   valide la géométrie et la logique, jamais la sûreté. Une trajectoire validée
   en simulation peut traverser la table.
@@ -224,8 +228,8 @@ marche pas.
 
 ## Ce qui reste à faire
 
-- Étalonnage à deux hauteurs, pour localiser un objet quelle que soit son
-  épaisseur
+- Asservissement visuel en fin d'approche : corriger l'écart pince ↔ objet
+  directement dans l'image, avec la pastille de la pince
 - Détection par apprentissage plutôt que par couleur
 - Séquence de saisie complète autonome, du repérage à la dépose
 

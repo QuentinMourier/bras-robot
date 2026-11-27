@@ -127,20 +127,19 @@ def orientation_fiable(cible, rapport_min: float = 1.3) -> bool:
         and cible.longueur / cible.largeur >= rapport_min
 
 
-def direction_sur_table(cible, homographie) -> float:
+def direction_sur_table(cible, vers_table) -> float:
     """Direction du grand axe de l'objet dans le repère du bras, en radians.
 
     L'angle mesuré dans l'image ne vaut pas celui sur la table : la caméra
     regarde de biais, ce qui déforme les angles. On transporte donc deux points
-    pris le long du grand axe à travers l'homographie, et c'est leur écart sur
-    la table qui donne la direction utile.
+    pris le long du grand axe à travers `vers_table`, fonction (u, v) -> (x, y)
+    qui projette un pixel sur le plan de l'objet, et c'est leur écart sur la
+    table qui donne la direction utile.
     """
-    from vision.etalonnage_camera import pixel_vers_table
-
     demi = cible.longueur / 2 * 0.8      # un peu en deçà des bouts
     dx, dy = np.cos(cible.angle) * demi, np.sin(cible.angle) * demi
-    x1, y1 = pixel_vers_table(cible.u - dx, cible.v - dy, homographie)
-    x2, y2 = pixel_vers_table(cible.u + dx, cible.v + dy, homographie)
+    x1, y1 = vers_table(cible.u - dx, cible.v - dy)
+    x2, y2 = vers_table(cible.u + dx, cible.v + dy)
     return float(np.arctan2(y2 - y1, x2 - x1))
 
 

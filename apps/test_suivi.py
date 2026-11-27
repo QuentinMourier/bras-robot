@@ -4,10 +4,11 @@
     venv/bin/python -m apps.test_suivi
 
 Une caméra factice fabrique l'image d'une cible colorée dont on choisit la
-position sur la table ; elle est projetée dans l'image par l'homographie
-INVERSE de celle qu'utilise le suivi. La chaîne testée est donc la vraie :
+position sur la table ; elle est projetée dans l'image par le modèle de
+caméra qu'utilise le suivi, parcouru en sens inverse. La chaîne testée est
+donc la vraie :
 
-    image de synthèse -> DetecteurCouleur -> homographie -> Asservissement
+    image de synthèse -> DetecteurCouleur -> modèle caméra -> Asservissement
                       -> BrasSimule
 
 Et comme on sait où l'on a posé la cible, on peut mesurer exactement ce que le
@@ -25,27 +26,28 @@ import numpy as np
 from materiel.asservissement import Asservissement, SortieSimulee
 from materiel.simulation import BrasSimule
 from vision.detection import DetecteurCouleur, orientation_fiable
-from vision.etalonnage_camera import charger_homographie
+from vision.etalonnage_3d import (charger_modele, pixel_vers_point,
+                                  point_vers_pixel)
+
+HAUTEUR = 0.05     # m : la barre de synthèse flotte à cette hauteur
 
 
 class CameraFactice:
     """Fabrique l'image d'une barre colorée posée à un endroit de la table."""
 
-    def __init__(self, homographie, largeur=1280, hauteur=720):
+    def __init__(self, modele, largeur=1280, hauteur=720):
         import cv2
 
         self.cv2 = cv2
         self.forme = (hauteur, largeur, 3)
         # Pour dessiner, il faut aller des mètres vers les pixels : c'est
         # l'inverse de ce que fait le suivi.
-        self.vers_pixels = np.linalg.inv(homographie)
+        self.modele = modele
         self.position = np.array([0.26, -0.05])
         self.orientation = 0.0          # grand axe sur la table, rad
 
     def _pixel(self, x, y):
-        p = self.cv2.perspectiveTransform(
-            np.array([[[float(x), float(y)]]]), self.vers_pixels)[0][0]
-        return float(p[0]), float(p[1])
+        return point_vers_pixel(x, y, HAUTEUR, self.modele)
 
     def capturer(self):
         image = np.zeros(self.forme, np.uint8)
@@ -67,14 +69,15 @@ class CameraFactice:
 
 def main():
     try:
-        homographie, hauteur = charger_homographie()
+        modele = charger_modele()
     except FileNotFoundError:
-        print("Pas d'homographie : lancez d'abord `etalonnage_camera ajuster`.")
+        print("Pas de modèle de caméra : lancez d'abord `etalonnage_3d ajuster`.")
         return 1
+    hauteur = HAUTEUR
 
     from apps.suivi import Vision
 
-    camera = CameraFactice(homographie)
+    camera = CameraFactice(modele)
     detecteur = DetecteurCouleur("bleu")
 
     print("=== 1. La cible de synthèse est-elle retrouvée là où on l'a mise ? ===")
@@ -88,8 +91,7 @@ def main():
             print(f"  ({x:+.2f},{y:+.2f}) : NON DÉTECTÉE")
             ecarts.append(np.inf)
             continue
-        from vision.etalonnage_camera import pixel_vers_table
-        rx, ry = pixel_vers_table(cible.u, cible.v, homographie)
+        rx, ry = pixel_vers_point(cible.u, cible.v, hauteur, modele)
         ecart = np.hypot(rx - x, ry - y) * 1000
         ecarts.append(ecart)
         print(f"  posée ({x:+.2f},{y:+.2f}) -> retrouvée ({rx:+.3f},{ry:+.3f})"
@@ -101,7 +103,7 @@ def main():
     bras = BrasSimule(bavard=False)
     sortie = SortieSimulee(bras)
     camera.position = np.array([0.26, -0.05])
-    vision = Vision(camera, detecteur, homographie, hauteur)
+    vision = Vision(camera, detecteur, modele, hauteur)
     vision.start()
     time.sleep(0.4)
 

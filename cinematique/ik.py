@@ -163,6 +163,79 @@ def position_de(angles) -> np.ndarray:
     return bras.forward_kinematics(angles)[:3, 3]
 
 
+# --- Approche par le dessus -------------------------------------------
+#
+# Par défaut, l'IK ne contraint que la position : l'angle d'abordage de la
+# pince (horizontal, par le dessus, de biais...) sort au hasard de ce que
+# l'optimiseur trouve. Pour un objet haut et fin, ça pousse l'objet au lieu
+# de le pincer (observé le 23 octobre 2026 sur un paquet de mouchoirs de
+# poche debout). Une approche par le dessus est mécaniquement plus sûre pour
+# ce genre d'objet.
+#
+# ikpy sait viser une orientation d'axe (orientation_mode="Z" contraint
+# l'axe Z du repère de préhension, qui est l'axe d'approche — voir
+# `cinematique.orientation`), en laissant le roulis libre, exactement comme
+# le découpage déjà en place entre position (ici) et roulis (orientation.py).
+#
+# Mesuré sur ce bras : viser la verticale pure (90°) sature `wrist_flex` à sa
+# butée URDF (±95°, cohérente avec la butée mesurée à la main) et coûte
+# jusqu'à 47 mm d'erreur de position selon l'endroit visé. Viser 70° depuis
+# l'horizontale reste loin de cette butée et retombe à quelques mm d'erreur,
+# tout en restant une approche nettement plongeante. 70° est donc le réglage
+# par défaut, pas 90°.
+ANGLE_APPROCHE_PAR_DESSUS_DEG = 70.0
+
+
+def direction_approche_par_dessus(x: float, y: float,
+                                  angle_deg: float = ANGLE_APPROCHE_PAR_DESSUS_DEG
+                                  ) -> np.ndarray:
+    """Vecteur unitaire d'approche, incliné vers le bas au-dessus de (x, y).
+
+    Dans le plan vertical contenant la cible et la base du bras : `angle_deg`
+    est l'inclinaison depuis l'horizontale (90° = vertical pur, voir le
+    commentaire ci-dessus sur ses limites).
+    """
+    horizontale = np.array([x, y, 0.0])
+    norme = np.linalg.norm(horizontale)
+    horizontale = horizontale / norme if norme > 1e-9 else np.array([1.0, 0.0, 0.0])
+    a = np.radians(angle_deg)
+    direction = np.cos(a) * horizontale + np.array([0.0, 0.0, -np.sin(a)])
+    return direction / np.linalg.norm(direction)
+
+
+def angles_pour_oriente(x: float, y: float, z: float, direction_approche,
+                        angles_initiaux=None) -> np.ndarray:
+    """Comme `angles_pour`, mais contraint aussi l'axe d'approche de la pince.
+
+    `direction_approche` est un vecteur unitaire du monde (voir
+    `direction_approche_par_dessus`). Le roulis reste libre : il est gelé par
+    MASQUE_LIENS_ACTIFS comme pour `angles_pour`, à régler ensuite avec
+    `cinematique.orientation.roulis_pour_aligner`.
+
+    Contrairement à `angles_pour`, l'erreur de position n'est pas toujours
+    proche de zéro : position et orientation sont deux cibles conjointes pour
+    4 articulations utiles (le roulis étant gelé), donc le système est
+    légèrement surcontraint. Retourne la meilleure solution trouvée ; appeler
+    `position_de` sur le résultat pour connaître l'erreur réellement obtenue.
+    """
+    cible = np.array([x, y, z])
+    direction_approche = np.asarray(direction_approche, dtype=float)
+    direction_approche = direction_approche / np.linalg.norm(direction_approche)
+    meilleure_solution, meilleure_erreur = None, np.inf
+
+    for depart in _points_de_depart(angles_initiaux):
+        solution = bras.inverse_kinematics(
+            cible, target_orientation=direction_approche,
+            orientation_mode="Z", initial_position=depart)
+        erreur = np.linalg.norm(bras.forward_kinematics(solution)[:3, 3] - cible)
+        if erreur < meilleure_erreur:
+            meilleure_solution, meilleure_erreur = solution, erreur
+        if meilleure_erreur < SEUIL_ARRET_ANTICIPE_M:
+            break
+
+    return meilleure_solution
+
+
 # --- Conversions entre le vecteur complet ikpy (7 valeurs, liens fixes inclus)
 # et les 5 angles moteurs utiles (shoulder_pan, shoulder_lift, elbow_flex,
 # wrist_flex, wrist_roll) manipulés par materiel.interface.Bras. ---

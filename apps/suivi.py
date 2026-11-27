@@ -47,17 +47,20 @@ import tty
 
 import numpy as np
 
-from cinematique.ik import angles_utiles
+from cinematique.ik import (angles_pour_oriente, angles_utiles,
+                            direction_approche_par_dessus, position_de,
+                            vecteur_complet)
 from cinematique.orientation import roulis_pour_aligner
 from cinematique.securite import ik_est_valide
 from materiel.etalonnage import angles_vers_degres, limiter
 from materiel.asservissement import (Asservissement, SortieServos,
                                      SortieSimulee)
-from materiel.etalonnage import AXES_BRAS, ZERO_DEG, degres_vers_angles
+from materiel.etalonnage import (AXES_BRAS, ZERO_DEG, degres_vers_angles,
+                                 servo_vers_urdf)
 from materiel.sts3215 import FICHIER_STOP, ErreurServo
 from vision.detection import (DetecteurCouleur, direction_sur_table,
                               orientation_fiable)
-from vision.etalonnage_camera import charger_homographie, pixel_vers_table
+from vision.etalonnage_3d import charger_modele, pixel_vers_point
 
 PERIODE_VISION = 0.0         # s : aucun plafond, la caméra donne sa cadence
 LISSAGE = 0.45               # 0 = cible figée, 1 = aucun lissage
@@ -66,16 +69,31 @@ SAUT_ABERRANT_M = 0.12       # au-delà, on tient la détection pour fausse
 ECART_ORIENTATION_MAX = np.radians(35.0)
 RECUL_SAISIE_M = 0.05        # distance de pré-saisie, en retrait de la cible
 
+# Hauteur par défaut du repère coloré au-dessus de la table. Elle sert deux
+# fois : pour choisir le plan où l'on coupe le rayon venu de la caméra (voir
+# `vision.etalonnage_3d.pixel_vers_point`), et comme hauteur de la pince.
+# À donner par --hauteur selon l'objet : c'est elle qui supprime la parallaxe.
+HAUTEUR_DEFAUT_M = 0.05
+
+# Roulis fixe pendant le suivi : un quart de tour (90°, en degrés servo donc
+# en rotation physique directe) depuis le zéro mesuré, une fois pour toutes.
+# Sans ça, la pince reste dans l'orientation où la cinématique inverse de
+# position seule la laisse — en pratique mors quasi verticaux, inutilisables
+# pour entourer un objet posé sur la table. Pas d'asservissement adaptatif
+# ici : juste ce quart de tour, fixé au démarrage et après retour au repos.
+ROULIS_SUIVI_DEG_SERVO_OFFSET = -90.0
+ROULIS_SUIVI_RAD = servo_vers_urdf(5, ZERO_DEG[5] + ROULIS_SUIVI_DEG_SERVO_OFFSET)
+
 
 class Vision(threading.Thread):
     """Détecte la cible en continu et tient à jour sa position sur la table."""
 
-    def __init__(self, camera, detecteur, homographie, hauteur,
+    def __init__(self, camera, detecteur, modele, hauteur,
                  lissage: float = LISSAGE, filtre=None):
         super().__init__(daemon=True, name="vision")
         self.camera = camera
         self.detecteur = detecteur
-        self.homographie = homographie
+        self.modele = modele
         self.hauteur = hauteur
         self.lissage = lissage
         self.filtre = filtre     # (x, y) -> bool : la cible est-elle a portee ?
@@ -111,8 +129,12 @@ class Vision(threading.Thread):
             if reste > 0:
                 time.sleep(reste)
 
+    def vers_table(self, u: float, v: float) -> tuple:
+        """Un pixel -> (x, y) dans le plan du repère coloré."""
+        return pixel_vers_point(u, v, self.hauteur, self.modele)
+
     def _integrer(self, cible) -> bool:
-        x, y = pixel_vers_table(cible.u, cible.v, self.homographie)
+        x, y = self.vers_table(cible.u, cible.v)
         nouvelle = np.array([x, y], dtype=float)
         if self.filtre is not None and not self.filtre(x, y):
             return False
@@ -128,7 +150,7 @@ class Vision(threading.Thread):
             self._position = nouvelle if ancienne is None \
                 else ancienne + (nouvelle - ancienne) * self.lissage
             if orientation_fiable(cible):
-                self._direction = direction_sur_table(cible, self.homographie)
+                self._direction = direction_sur_table(cible, self.vers_table)
             self._vue_a = time.monotonic()
             self.detections += 1
         return True
@@ -165,7 +187,8 @@ def lire_touche(delai: float = 0.2):
 class Application:
     def __init__(self, args):
         self.args = args
-        self.homographie, self.hauteur = charger_homographie()
+        self.modele = charger_modele()
+        self.hauteur = args.hauteur
         self.simu = args.simu
 
         from vision.camera import Camera
@@ -183,8 +206,11 @@ class Application:
         self.asser = Asservissement(sortie, frequence=args.frequence,
                                     vitesse_max=args.vitesse,
                                     bavard=True)
+        # Mors horizontaux dès le départ, un quart de tour fixe — voir
+        # ROULIS_SUIVI_DEG_SERVO_OFFSET.
+        self.asser.tourner_poignet(ROULIS_SUIVI_RAD)
         self.vision = Vision(self.camera, DetecteurCouleur(args.couleur),
-                             self.homographie, self.hauteur,
+                             self.modele, self.hauteur,
                              lissage=args.lissage,
                              filtre=lambda x, y: self.atteignable(
                                  x, y, self.hauteur))
@@ -197,7 +223,7 @@ class Application:
         Contrôle qui manquait, et dont l'absence a coûté cher le 27 septembre
         2026 : la détection prend la plus grosse tache de la couleur cherchée,
         or la table en portait d'autres — une bouteille, un livre — situées
-        HORS de la zone étalonnée. L'homographie y est extrapolée, donc elle
+        HORS de la zone étalonnée. L'étalonnage y est extrapolé, donc il
         rend une position fantaisiste, vers laquelle l'asservissement s'est mis
         à tirer jusqu'à écraser la pince sur la table.
 
@@ -225,8 +251,35 @@ class Application:
     def angles_consigne(self):
         return np.array(degres_vers_angles(self.asser.profil.consigne))
 
+    def _attendre_angles(self, angles_cible, tolerance_deg: float = 1.5,
+                         delai: float = 8.0) -> bool:
+        """Attend que la consigne articulaire rejoigne angles_cible (rad).
+
+        `attendre_arrivee` ne sait attendre qu'une cible cartésienne (viser) ;
+        l'approche par le dessus fixe les angles directement (viser_angles,
+        `_cible_xyz` resté à None), d'où ce pendant pour l'attendre.
+        """
+        cibles_deg = angles_vers_degres(angles_cible)
+        fin = time.monotonic() + delai
+        while time.monotonic() < fin:
+            if not self.asser._tourne:
+                return False
+            consigne = self.asser.etat()["consigne_deg"]
+            ecart = max(abs(consigne[sid] - cibles_deg[sid]) for sid in AXES_BRAS)
+            if ecart <= tolerance_deg:
+                return True
+            time.sleep(self.asser.dt)
+        return False
+
     def attraper(self):
-        """Oriente les mors, ouvre, va sur la cible, referme."""
+        """Oriente poignet et mors pour une approche par le dessus, ouvre, saisit.
+
+        Saisir par le dessus (poignet plongeant) plutôt que de côté évite de
+        pousser un objet haut et fin avant de le pincer — observé le 23
+        octobre 2026 sur un paquet de mouchoirs de poche debout. Voir
+        `cinematique.ik.direction_approche_par_dessus` pour pourquoi 70° et
+        pas 90° (butée de wrist_flex).
+        """
         position, direction = self.vision.derniere()
         if position is None:
             print("  aucune cible fraîche — rien à attraper")
@@ -237,15 +290,38 @@ class Application:
             print(f"  cible ({x:+.3f}, {y:+.3f}) hors d'atteinte — saisie "
                   "abandonnée")
             return
-        print(f"  saisie de ({x:+.3f}, {y:+.3f})")
+        print(f"  saisie de ({x:+.3f}, {y:+.3f}), approche par le dessus")
+
+        direction_approche = direction_approche_par_dessus(x, y)
+        angles_actuels = self.angles_consigne()
+
+        # Pré-saisie en retrait, puis approche : la pince arrive sur l'objet
+        # par un mouvement franc au lieu de le pousser de biais.
+        pre = np.array([x, y]) - np.array([x, y]) / np.linalg.norm([x, y]) \
+            * RECUL_SAISIE_M
+
+        solution_pre = angles_pour_oriente(
+            pre[0], pre[1], self.hauteur, direction_approche,
+            angles_initiaux=vecteur_complet(angles_actuels))
+        angles_pre = angles_utiles(solution_pre)
+
+        solution = angles_pour_oriente(
+            x, y, self.hauteur, direction_approche,
+            angles_initiaux=vecteur_complet(angles_pre))
+        angles_cible = angles_utiles(solution)
+        erreur_m = float(np.linalg.norm(
+            position_de(solution) - np.array([x, y, self.hauteur])))
+        if erreur_m > 0.015:
+            print(f"  attention : approche par le dessus imprécise ici "
+                  f"({erreur_m * 1000:.0f} mm, butée articulaire probable)")
 
         if direction is not None:
-            roulis, ecart = roulis_pour_aligner(self.angles_consigne(), direction)
+            roulis, ecart = roulis_pour_aligner(angles_cible, direction)
             if ecart <= ECART_ORIENTATION_MAX:
                 print(f"  objet orienté à {np.degrees(direction):+.0f}° : "
                       f"roulis {np.degrees(roulis):+.0f}°")
-                self.asser.tourner_poignet(roulis)
-                time.sleep(1.0)
+                angles_pre[4] = roulis
+                angles_cible[4] = roulis
             else:
                 # L'axe des mors ne peut pas être amené perpendiculaire à
                 # l'objet depuis cette posture : le dire, et saisir quand même
@@ -257,14 +333,10 @@ class Application:
 
         self.bras.ouvrir_pince()
 
-        # Pré-saisie en retrait, puis approche : la pince arrive sur l'objet
-        # par un mouvement franc au lieu de le pousser de biais.
-        pre = np.array([x, y]) - np.array([x, y]) / np.linalg.norm([x, y]) \
-            * RECUL_SAISIE_M
-        self.asser.viser(pre[0], pre[1], self.hauteur)
-        self.asser.attendre_arrivee(delai=8)
-        self.asser.viser(x, y, self.hauteur)
-        self.asser.attendre_arrivee(delai=8)
+        self.asser.viser_angles(angles_pre)
+        self._attendre_angles(angles_pre, delai=8)
+        self.asser.viser_angles(angles_cible)
+        self._attendre_angles(angles_cible, delai=8)
 
         self.bras.fermer_pince()
         tenu = self.bras.pince_tient()
@@ -272,8 +344,9 @@ class Application:
 
     def repos(self):
         self.suit = False
-        self.asser.viser_angles(np.array(degres_vers_angles(
-            {s: ZERO_DEG[s] for s in AXES_BRAS})))
+        angles = np.array(degres_vers_angles({s: ZERO_DEG[s] for s in AXES_BRAS}))
+        angles[4] = ROULIS_SUIVI_RAD   # mors horizontaux, pas le zéro brut
+        self.asser.viser_angles(angles)
         print("  retour au repos")
 
     def etat(self):
@@ -343,6 +416,19 @@ class Application:
 
     def fermer(self):
         self.vision.tourne = False
+
+        # Avant de couper, ramener le bras à sa pose de repos posée à la
+        # main (pose_repos.json) : moteurs relâchés ensuite, il reste en
+        # appui au lieu de pendre dans le vide. Seulement si l'asservissement
+        # tourne encore — un arrêt d'urgence ou une erreur a déjà figé le
+        # bras où il est, et le bouger alors serait imprudent.
+        if self.asser._tourne:
+            from materiel.approche import aller_au_repos_asservi
+            print("  retour à la pose de repos avant extinction...")
+            if not aller_au_repos_asservi(self.asser):
+                print("  pose de repos non atteinte dans le délai — "
+                      "arrêt quand même")
+
         self.asser.arreter("fin de session")
         try:
             self.camera.close()
@@ -360,6 +446,9 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter)
     parseur.add_argument("--couleur", default="rouge")
     parseur.add_argument("--simu", action="store_true")
+    parseur.add_argument("--hauteur", type=float, default=HAUTEUR_DEFAUT_M,
+                         help="hauteur du repère coloré au-dessus de la "
+                              f"table, en m (défaut {HAUTEUR_DEFAUT_M})")
     parseur.add_argument("--port", default="/dev/ttyACM0")
     parseur.add_argument("--frequence", type=float, default=50.0)
     parseur.add_argument("--recul", type=float, default=RECUL_SUIVI_M,
@@ -376,8 +465,9 @@ def main():
     try:
         application = Application(args)
     except FileNotFoundError:
-        print("Pas d'homographie : lancez d'abord\n"
-              "    venv/bin/python -m vision.etalonnage_camera ajuster")
+        print("Pas de modèle de caméra : lancez d'abord\n"
+              "    venv/bin/python -m vision.etalonnage_3d capturer\n"
+              "    venv/bin/python -m vision.etalonnage_3d ajuster")
         return 1
     except (ErreurServo, OSError) as erreur:
         print(f"Bras injoignable : {erreur}")
