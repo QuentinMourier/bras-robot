@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
 """Tournée de prise-dépose : un objet visite plusieurs emplacements et revient.
 
+    venv/bin/python -m apps.tournee --objet "glue stick"
     venv/bin/python -m apps.tournee --couleur bleu --hauteur 0.055
-    venv/bin/python -m apps.tournee --emplacements 0.25,-0.10 0.27,0.00
+    venv/bin/python -m apps.tournee --objet cup --emplacements 0.25,-0.10 0.27,0.00
+
+Avec --objet, l'objet est reconnu par son nom (YOLOE, voir `vision.objets`),
+sa hauteur mesurée dans l'image : ni gommette ni --hauteur. Avec --couleur,
+c'est le repère coloré d'avant, à la hauteur donnée.
 
 À chaque étape : repérer l'objet à la caméra, le saisir, le soulever, le
 déposer à l'emplacement suivant, s'écarter, mesurer où il a atterri. La
@@ -31,6 +36,7 @@ from cinematique.securite import dans_zone
 from materiel.approche import aller_asservi
 from materiel.sts3215 import ErreurServo
 from vision.detection import DetecteurCouleur
+from vision.objets import DetecteurObjets
 from vision.etalonnage_3d import pixel_vers_point
 
 # Pose d'où regarder la zone : pince écartée sur le côté, hors du champ.
@@ -45,10 +51,14 @@ TOMBE_M = 0.025      # au-delà de cet écart, l'objet n'est plus debout là
 
 
 class Tournee:
-    def __init__(self, application, couleur: str, hauteur: float):
+    def __init__(self, application, couleur: str, hauteur: float, objet=None):
         self.app = application
         self.hauteur = hauteur
-        self.detecteur = DetecteurCouleur(couleur, surface_min=200)
+        self.objet = objet
+        if objet:
+            self.detecteur = DetecteurObjets([objet])
+        else:
+            self.detecteur = DetecteurCouleur(couleur, surface_min=200)
 
     def observer(self) -> None:
         """S'écarter vite vers la pose d'observation."""
@@ -67,17 +77,29 @@ class Tournee:
         image = self.app.vision.image_apres(time.monotonic())
         if image is None:
             return None
-        trouves = []
-        for cible in self.detecteur.detecter_plusieurs(image):
-            point = np.array(pixel_vers_point(cible.u, cible.v, self.hauteur,
-                                              self.app.modele))
-            if dans_zone(*point):
-                trouves.append(point)
+        trouves = self._trouver(image)
         if not trouves:
             return None
         if attendu is None:
             return trouves[0]
         return min(trouves, key=lambda p: np.linalg.norm(p - attendu))
+
+    def _trouver(self, image) -> list:
+        """Positions (x, y) des candidats dans la zone de travail."""
+        if not self.objet:
+            points = [np.array(pixel_vers_point(c.u, c.v, self.hauteur,
+                                                self.app.modele))
+                      for c in self.detecteur.detecter_plusieurs(image)]
+            return [p for p in points if dans_zone(*p)]
+        objets = self.detecteur.detecter(image, self.app.modele, dans_zone)
+        if objets:
+            # La saisie, le transport et la dépose se calent tous sur cette
+            # hauteur : c'est elle que --hauteur donnait à la main.
+            o = objets[0]
+            self.app.hauteur = o.hauteur_saisie
+            print(f"  {o.nom} vu ({o.confiance:.2f}) : hauteur "
+                  f"{o.hauteur * 100:.1f} cm, diamètre {o.rayon * 200:.1f} cm")
+        return [np.array([o.x, o.y]) for o in objets]
 
     def deplacer(self, position, destination) -> bool:
         """Une étape : saisir en `position`, déposer en `destination`."""
@@ -145,6 +167,9 @@ def main():
     parseur = argparse.ArgumentParser(
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter)
+    parseur.add_argument("--objet",
+                         help="objet à reconnaître, nommé en anglais "
+                              "(remplace --couleur et --hauteur)")
     parseur.add_argument("--couleur", default="bleu")
     parseur.add_argument("--hauteur", type=float, default=HAUTEUR_DEFAUT_M,
                          help="hauteur du repère coloré au-dessus de la "
@@ -175,8 +200,8 @@ def main():
         application.vision.start()
         application.asser.demarrer()
         time.sleep(1.0)
-        bilan = Tournee(application, args.couleur, args.hauteur).tourner(
-            args.emplacements)
+        bilan = Tournee(application, args.couleur, args.hauteur,
+                        args.objet).tourner(args.emplacements)
         if not application.asser.etat()["tourne"]:
             print(f"Boucle arrêtée : {application.asser.motif_arret}")
     except KeyboardInterrupt:

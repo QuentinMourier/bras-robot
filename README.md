@@ -74,6 +74,7 @@ materiel/        the arm, real or simulated
 vision/          the eyes
   camera.py        camera access, shared by everything else
   detection.py     colour tracking, position AND orientation
+  objets.py        objects recognised by name (YOLOE): position and height
   etalonnage_3d.py  automatic calibration: camera, markers, arm zero offsets
 
 apps/            applications
@@ -186,6 +187,7 @@ python -m vision.etalonnage_3d capturer   # the arm walks a 3D grid
 python -m vision.etalonnage_3d ajuster    # model + cross-validated error
 python -m apps.suivi --couleur rouge --hauteur 0.10   # object 10 cm tall
 python -m apps.tournee --couleur bleu --hauteur 0.055 # pick-and-place loop
+python -m apps.tournee --objet "glue stick"   # same, object found by name
 ```
 
 ---
@@ -231,6 +233,7 @@ venv/bin/python -m materiel.test_servos scan
 venv/bin/python -m materiel.pilote              # keyboard jogging
 venv/bin/python -m apps.suivi --couleur rouge   # tracking and grasping
 venv/bin/python -m apps.tournee                 # pick-and-place loop
+venv/bin/python -m vision.objets "glue stick"   # what YOLOE sees, height included
 ```
 
 `comprendre_simulation.py` is a runnable lesson in five steps: state, forward

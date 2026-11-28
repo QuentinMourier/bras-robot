@@ -75,6 +75,7 @@ materiel/        le bras, réel ou simulé
 vision/          les yeux
   camera.py        accès caméra, partagé par tout le reste
   detection.py     repérage par couleur, position ET orientation
+  objets.py        objets reconnus par leur nom (YOLOE) : position et hauteur
   etalonnage_3d.py  étalonnage automatique : caméra, pastilles, zéros du bras
 
 apps/            les applications
@@ -190,6 +191,7 @@ python -m vision.etalonnage_3d capturer   # le bras parcourt une grille 3D
 python -m vision.etalonnage_3d ajuster    # modèle + erreur en validation croisée
 python -m apps.suivi --couleur rouge --hauteur 0.10   # objet à 10 cm de haut
 python -m apps.tournee --couleur bleu --hauteur 0.055 # prise-dépose en boucle
+python -m apps.tournee --objet "glue stick"   # idem, objet reconnu par son nom
 ```
 
 ---
@@ -236,6 +238,7 @@ venv/bin/python -m materiel.test_servos scan
 venv/bin/python -m materiel.pilote              # pilotage au clavier
 venv/bin/python -m apps.suivi --couleur rouge   # suivi et saisie
 venv/bin/python -m apps.tournee                 # prise-dépose en boucle
+venv/bin/python -m vision.objets "glue stick"   # ce que voit YOLOE, hauteur comprise
 ```
 
 `comprendre_simulation.py` est une leçon exécutable en cinq étapes : l'état, la
