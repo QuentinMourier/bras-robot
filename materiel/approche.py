@@ -202,6 +202,12 @@ def _rejoindre_angles(asser, cible_deg: dict, delai: float,
     return False
 
 
+def aller_angles_asservi(asser, cible_deg: dict, delai: float = 20.0,
+                         tolerance_deg: float = 1.5) -> bool:
+    """Rejoint des angles servo (degrés) par la boucle continue."""
+    return _rejoindre_angles(asser, cible_deg, delai, tolerance_deg)
+
+
 def revenir_au_neutre_asservi(asser, delai: float = 20.0,
                               tolerance_deg: float = 1.5) -> bool:
     """Ramène le bras à POSE_NEUTRE_DEG par la boucle continue."""

@@ -29,8 +29,9 @@ class Bras(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def ouvrir_pince(self) -> None:
-        """Ouvre complètement la pince (mâchoire mobile, joint 'gripper')."""
+    def ouvrir_pince(self, de: float = None, vitesse: int = None) -> None:
+        """Ouvre la pince (mâchoire mobile, joint 'gripper') : complètement, ou
+        de `de` degrés depuis sa position ; `vitesse` en pas/s du servo."""
         raise NotImplementedError
 
     @abstractmethod

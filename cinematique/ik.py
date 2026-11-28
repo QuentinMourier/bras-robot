@@ -204,7 +204,8 @@ def direction_approche_par_dessus(x: float, y: float,
 
 
 def angles_pour_oriente(x: float, y: float, z: float, direction_approche,
-                        angles_initiaux=None) -> np.ndarray:
+                        angles_initiaux=None,
+                        essais: int = N_ESSAIS_MULTI_DEPART) -> np.ndarray:
     """Comme `angles_pour`, mais contraint aussi l'axe d'approche de la pince.
 
     `direction_approche` est un vecteur unitaire du monde (voir
@@ -217,13 +218,18 @@ def angles_pour_oriente(x: float, y: float, z: float, direction_approche,
     4 articulations utiles (le roulis étant gelé), donc le système est
     légèrement surcontraint. Retourne la meilleure solution trouvée ; appeler
     `position_de` sur le résultat pour connaître l'erreur réellement obtenue.
+
+    Surcontraint, le système n'atteint presque jamais le seuil d'arrêt
+    anticipé : les six départs sont alors tous essayés. Avec un bon
+    `angles_initiaux`, `essais=1` suffit — et planifier une saisie passe de
+    ~100 résolutions (1 s) à une quinzaine.
     """
     cible = np.array([x, y, z])
     direction_approche = np.asarray(direction_approche, dtype=float)
     direction_approche = direction_approche / np.linalg.norm(direction_approche)
     meilleure_solution, meilleure_erreur = None, np.inf
 
-    for depart in _points_de_depart(angles_initiaux):
+    for depart in _points_de_depart(angles_initiaux)[:essais]:
         solution = bras.inverse_kinematics(
             cible, target_orientation=direction_approche,
             orientation_mode="Z", initial_position=depart)

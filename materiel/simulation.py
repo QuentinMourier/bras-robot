@@ -266,11 +266,15 @@ class BrasSimule(Bras):
     # ------------------------------------------------------------------
     # Pince
     # ------------------------------------------------------------------
-    def ouvrir_pince(self) -> None:
-        """Ouvre la pince. Rien ne peut la gêner en simulation."""
-        self._degres[AXE_PINCE] = PINCE_OUVERTE
+    def ouvrir_pince(self, de: float = None, vitesse: int = None) -> None:
+        """Ouvre la pince, de `de` degrés seulement si donné (voir BrasServos).
+
+        Rien ne peut la gêner en simulation, et la vitesse n'y change rien.
+        """
+        self._degres[AXE_PINCE] = PINCE_OUVERTE if de is None \
+            else min(PINCE_OUVERTE, self._degres[AXE_PINCE] + de)
         self.trajectoire.append(dict(self._degres))
-        self._dire(f"pince ouverte à {PINCE_OUVERTE:+.1f}°")
+        self._dire(f"pince ouverte à {self._degres[AXE_PINCE]:+.1f}°")
 
     def fermer_pince(self) -> None:
         """Ferme la pince, qui va toujours jusqu'au bout faute d'objet."""

@@ -56,6 +56,7 @@ import numpy as np
 
 from cinematique.jacobienne import (AMORTISSEMENT, AXES_POSITION, _resoudre,
                                     position, position_et_jacobienne)
+from cinematique.securite import posture_sure
 from materiel.etalonnage import (AXES_BRAS, LIMITES_DEG, NOMS_ARM101,
                                  angles_vers_degres, degres_vers_angles,
                                  limiter)
@@ -234,6 +235,7 @@ class Asservissement:
         self.profil = Profil(depart, vitesse_max, accel_max)
         self._angles_but = np.array(degres_vers_angles(depart))
         self._cible_xyz = None
+        self._posture_sure = posture_sure(self._angles_but)[0]
 
         self._verrou = threading.Lock()
         self._fil = None
@@ -258,6 +260,39 @@ class Asservissement:
         with self._verrou:
             self._cible_xyz = None
             self._angles_but = np.array(angles, dtype=float)
+
+    def regler_vitesse(self, articulaire: float = None,
+                       cartesienne: float = None,
+                       accel_articulaire: float = None) -> None:
+        """Change les vitesses maximales en cours de route, rampes comprises.
+
+        Sans `accel_articulaire`, l'accélération suit la vitesse (même rapport
+        qu'au départ) : la rampe dure toujours le même temps.
+        """
+        with self._verrou:
+            if articulaire is not None:
+                rapport = self.profil.accel_max / self.profil.vitesse_max
+                self.profil.vitesse_max = articulaire
+                self.profil.accel_max = articulaire * rapport \
+                    if accel_articulaire is None else accel_articulaire
+            if cartesienne is not None:
+                rapport = self.accel_cartesienne / self.vitesse_cartesienne
+                self.vitesse_cartesienne = cartesienne
+                self.accel_cartesienne = cartesienne * rapport
+
+    def immobiliser(self) -> None:
+        """Fige le bras là où il est VRAIMENT, sans arrêter la boucle.
+
+        La consigne est recalée sur la position mesurée et les vitesses
+        annulées : un moteur gêné par un contact cesse aussitôt de pousser,
+        alors qu'un simple « viser ici » le laisserait forcer jusqu'à la
+        consigne qu'il n'atteint pas.
+        """
+        with self._verrou:
+            reelles = self.sortie.positions()
+            self.profil.figer(reelles)
+            self._cible_xyz = None
+            self._angles_but = np.array(degres_vers_angles(reelles))
 
     def tourner_poignet(self, roulis_rad: float) -> None:
         """Change le roulis du poignet sans toucher au reste.
@@ -398,18 +433,25 @@ class Asservissement:
 
         # Le roulis est toujours mené vers son but propre, cible cartésienne ou
         # non : il n'entre pas dans le positionnement.
-        ecart_roulis = np.degrees(but[4] - angles[4])
+        ecarts = np.degrees(but - angles)
         vitesses = {}
-        for indice, sid in enumerate(AXES_BRAS):
-            if cible is not None and indice != 4:
-                vitesses[sid] = np.degrees(v_articulaire[indice])
-            elif indice == 4:
+        if cible is not None:
+            for indice, sid in enumerate(AXES_BRAS):
+                vitesses[sid] = np.degrees(v_articulaire[indice]) if indice != 4 \
+                    else vitesse_d_approche(ecarts[4], self.profil.vitesse_max,
+                                            self.profil.accel_max)
+        else:
+            # Mouvement coordonné : vitesse et freinage de chaque axe au
+            # prorata de ce qui lui reste à faire. Tous arrivent ensemble, en
+            # ligne droite dans l'espace articulaire. Chacun à son rythme, ils
+            # arrivaient l'un après l'autre : trajectoire tordue, et un à-coup
+            # à chaque arrivée.
+            plus_grand = max(float(np.max(np.abs(ecarts))), 1e-6)
+            for indice, sid in enumerate(AXES_BRAS):
+                part = max(abs(ecarts[indice]) / plus_grand, 0.02)
                 vitesses[sid] = vitesse_d_approche(
-                    ecart_roulis, self.profil.vitesse_max, self.profil.accel_max)
-            else:
-                vitesses[sid] = vitesse_d_approche(
-                    np.degrees(but[indice] - angles[indice]),
-                    self.profil.vitesse_max, self.profil.accel_max)
+                    ecarts[indice], self.profil.vitesse_max * part,
+                    self.profil.accel_max * part)
 
         consigne = self.profil.appliquer(vitesses, self.dt)
 
@@ -421,6 +463,16 @@ class Asservissement:
                 self.profil.consigne[sid] = borne
                 self.profil.vitesse[sid] = 0.0    # inutile de pousser la butée
             bornees[sid] = borne
+
+        # Posture entière : les butées, axe par axe, laissent le bras basculer
+        # par-dessus son socle (voir cinematique.securite). Contrôlé ici, sur
+        # ce qui part sur le bus, pour couvrir viser ET viser_angles. On
+        # n'arrête que si la posture QUITTE la zone sûre : un bras qui en part
+        # dehors, après un arrêt d'urgence par exemple, doit pouvoir y revenir.
+        sure, motif = posture_sure(degres_vers_angles(bornees))
+        if not sure and self._posture_sure:
+            raise Arret(f"posture refusée : {motif}")
+        self._posture_sure = sure
 
         self.sortie.ecrire(bornees, dict(self.profil.vitesse))
 

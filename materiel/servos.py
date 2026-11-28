@@ -70,6 +70,7 @@ DELAI_PALIER = 6.0           # s avant de déclarer un palier en échec
 
 MARGE_PRISE_DEG = 5.0  # écart mini à la fermeture à vide pour parler de prise
 CHARGE_PRISE = 80      # ‰ : effort de maintien au-delà duquel la pince serre
+DELAI_RELACHEMENT = 1.0  # s laissées à la charge pour retomber avant d'ouvrir
 
 
 class BrasServos(Bras):
@@ -325,11 +326,30 @@ class BrasServos(Bras):
     # ------------------------------------------------------------------
     # Pince
     # ------------------------------------------------------------------
-    def ouvrir_pince(self) -> None:
-        """Ouvre la pince, en cédant si un obstacle gêne l'ouverture."""
-        self.bus.tenir(AXE_PINCE, vitesse=self.vitesse, accel=self.accel)
+    def ouvrir_pince(self, de: float = None, vitesse: int = None) -> None:
+        """Ouvre la pince, en cédant si un obstacle gêne l'ouverture.
+
+        Après une prise, la charge lue est celle du serrage lui-même, bien
+        au-delà du seuil d'obstacle : la surveillance cédait dès le premier
+        relevé, et la pince restait fermée sur l'objet (28 novembre 2026, le
+        stick ramené jusqu'à la pose de repos). On relâche donc d'abord
+        l'effort — `tenir` recopie la position dans la consigne — et l'on
+        attend que la charge retombe avant d'ouvrir sous surveillance.
+
+        `de` (degrés) n'ouvre que d'autant depuis la position actuelle : pour
+        lâcher un objet sans que le mors mobile, en pivotant de 110°, ne
+        l'emporte avec lui.
+        """
+        vitesse = self.vitesse if vitesse is None else vitesse
+        depart = self.bus.tenir(AXE_PINCE, vitesse=vitesse, accel=self.accel)
+        fin = time.monotonic() + DELAI_RELACHEMENT
+        while time.monotonic() < fin \
+                and abs(self.charge(AXE_PINCE)) > self.charge_max // 2:
+            time.sleep(0.05)
+        but = PINCE_OUVERTE if de is None \
+            else min(PINCE_OUVERTE, pas_en_degres(depart) + de)
         atteint, pic, obstacle = self.bus.aller_a_surveille(
-            AXE_PINCE, degres_en_pas(PINCE_OUVERTE), vitesse=self.vitesse,
+            AXE_PINCE, degres_en_pas(but), vitesse=vitesse,
             accel=self.accel, charge_max=self.charge_max)
         etat = "bloquée" if obstacle else "ouverte"
         self._dire(f"pince {etat} à {pas_en_degres(atteint):+.1f}° "
