@@ -55,6 +55,7 @@ class Tournee:
         self.app = application
         self.hauteur = hauteur
         self.objet = objet
+        self.direction = None     # grand axe du dernier objet repéré
         if objet:
             self.detecteur = DetecteurObjets([objet])
         else:
@@ -80,30 +81,35 @@ class Tournee:
         trouves = self._trouver(image)
         if not trouves:
             return None
-        if attendu is None:
-            return trouves[0]
-        return min(trouves, key=lambda p: np.linalg.norm(p - attendu))
+        i = 0 if attendu is None else min(
+            range(len(trouves)),
+            key=lambda k: np.linalg.norm(trouves[k][0] - attendu))
+        point, objet = trouves[i]
+        self.direction = None
+        if objet is not None:
+            # La saisie, le transport et la dépose se calent tous sur cette
+            # hauteur : c'est elle que --hauteur donnait à la main.
+            self.app.hauteur = objet.hauteur_saisie
+            self.direction = objet.direction
+            print(f"  {objet.nom} vu ({objet.confiance:.2f}), {objet.forme} : "
+                  f"hauteur {objet.hauteur * 100:.1f} cm, largeur "
+                  f"{objet.rayon * 200:.1f} cm")
+        return point
 
     def _trouver(self, image) -> list:
-        """Positions (x, y) des candidats dans la zone de travail."""
+        """[(position (x, y), Objet ou None)] des candidats dans la zone."""
         if not self.objet:
             points = [np.array(pixel_vers_point(c.u, c.v, self.hauteur,
                                                 self.app.modele))
                       for c in self.detecteur.detecter_plusieurs(image)]
-            return [p for p in points if dans_zone(*p)]
-        objets = self.detecteur.detecter(image, self.app.modele, dans_zone)
-        if objets:
-            # La saisie, le transport et la dépose se calent tous sur cette
-            # hauteur : c'est elle que --hauteur donnait à la main.
-            o = objets[0]
-            self.app.hauteur = o.hauteur_saisie
-            print(f"  {o.nom} vu ({o.confiance:.2f}) : hauteur "
-                  f"{o.hauteur * 100:.1f} cm, diamètre {o.rayon * 200:.1f} cm")
-        return [np.array([o.x, o.y]) for o in objets]
+            return [(p, None) for p in points if dans_zone(*p)]
+        return [(np.array([o.x, o.y]), o)
+                for o in self.detecteur.detecter(image, self.app.modele,
+                                                 dans_zone)]
 
     def deplacer(self, position, destination) -> bool:
         """Une étape : saisir en `position`, déposer en `destination`."""
-        if not self.app.attraper(position):
+        if not self.app.attraper(position, self.direction):
             print("  saisie manquée")
             return False
         if not self.app.soulever(self.app.derniere_saisie):

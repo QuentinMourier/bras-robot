@@ -29,6 +29,7 @@ ensuite.
 """
 
 import argparse
+import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -46,34 +47,64 @@ HAUTEUR_MAX_M = 0.25          # au-delà, l'hypothèse « debout » est fausse
 # On vise juste sous le dessus, comme le repère coloré d'avant (5,5 cm sur un
 # bâton de 6) : la saisie enfonce ensuite la pince de ENFONCEMENT_M.
 PRISE_SOUS_SOMMET_M = 0.005
+# Le bout du mors fixe finit ~1,4 cm sous la hauteur visée (ENFONCEMENT_M le
+# long d'une approche à 70°) : en dessous de 2,2 cm, il frotterait la table.
+Z_SAISIE_MIN_M = 0.022
 ALLONGEMENT_MIN = 1.5         # on ne s'oriente que sur un objet allongé
+# Un contour allongé qui n'est PAS dans l'axe de la verticale de l'image
+# vient d'un objet couché (un stylo en biais), pas d'un objet debout.
+ALLONGEMENT_COUCHE = 2.0
+ECART_VERTICALE_DEG = 25.0
+BANDE_BORD_M = 0.005          # demi-largeur de la bande où mesurer le bord
 
 
 @dataclass
 class Objet:
     nom: str
     confiance: float
-    x: float                  # axe de l'objet sur la table, repère du bras, m
+    x: float                  # point à saisir, repère du bras, m
     y: float
     hauteur: float            # du dessus au-dessus de la table, m
-    rayon: float              # demi-largeur vue, m
+    rayon: float              # demi-largeur à pincer, m
     direction: float | None   # grand axe sur la table (rad), None si rond
+    forme: str                # "debout", "couché" ou "creux"
     masque: np.ndarray        # booléen, taille de l'image
+    centre: tuple = None      # axe de l'objet (le milieu du trou si creux)
+    trou: float = 0.0         # diamètre du trou si creux, m
 
     @property
     def hauteur_saisie(self) -> float:
-        """Où viser en z : sous le dessus, sans descendre sous la mi-hauteur."""
-        return max(self.hauteur - PRISE_SOUS_SOMMET_M, self.hauteur / 2)
+        """Où viser en z : sous le dessus, sans descendre sous la mi-hauteur
+        ni assez bas pour que la pince touche la table."""
+        return max(self.hauteur - PRISE_SOUS_SOMMET_M, self.hauteur / 2,
+                   Z_SAISIE_MIN_M)
+
+
+def _camera(modele: dict) -> np.ndarray:
+    import cv2
+
+    R, _ = cv2.Rodrigues(modele["rvec"])
+    return -R.T @ modele["tvec"]
 
 
 def _direction_horizontale(x: float, y: float, modele: dict) -> np.ndarray:
     """Unitaire horizontal de la caméra vers (x, y) : le sens « vers le fond »."""
-    import cv2
-
-    R, _ = cv2.Rodrigues(modele["rvec"])
-    camera = -R.T @ modele["tvec"]
+    camera = _camera(modele)
     d = np.array([x - camera[0], y - camera[1]])
     return d / np.linalg.norm(d)
+
+
+def pixels_vers_plan(us, vs, z: float, modele: dict) -> np.ndarray:
+    """`pixel_vers_point` pour un lot de pixels : tableau (n, 2) en mètres."""
+    import cv2
+
+    pixels = np.stack([us, vs], axis=1).astype(np.float64)[:, None, :]
+    normalises = cv2.undistortPoints(pixels, modele["K"], modele["dist"])[:, 0]
+    R, _ = cv2.Rodrigues(modele["rvec"])
+    camera = _camera(modele)
+    rayons = np.column_stack([normalises, np.ones(len(normalises))]) @ R
+    t = (z - camera[2]) / rayons[:, 2]
+    return camera[:2] + t[:, None] * rayons[:, :2]
 
 
 def _hauteur_au_pixel(x: float, y: float, v_vise: float, modele: dict) -> float:
@@ -83,18 +114,41 @@ def _hauteur_au_pixel(x: float, y: float, v_vise: float, modele: dict) -> float:
     return float(zs[np.argmin(np.abs(vs - v_vise))])
 
 
-def localiser(masque: np.ndarray, modele: dict):
-    """(x, y, hauteur, rayon, direction) d'un objet debout, depuis son masque."""
+def _rectangle(points: np.ndarray):
+    """(centre, longueur, largeur, angle du grand axe en rad) d'un nuage."""
     import cv2
 
-    vs, us = np.nonzero(masque)
+    (cx, cy), (a, b), angle_deg = cv2.minAreaRect(points.astype(np.float32))
+    if a < b:
+        a, b = b, a
+        angle_deg += 90.0
+    return np.array([cx, cy]), a, b, float(np.radians(angle_deg))
+
+
+def _est_couche(us, vs, modele: dict) -> bool:
+    """Contour allongé hors de l'axe de la verticale de l'image ?"""
+    points = np.column_stack([us, vs]).astype(float)
+    valeurs, vecteurs = np.linalg.eigh(np.cov(points.T))
+    if valeurs[0] <= 0 or np.sqrt(valeurs[1] / valeurs[0]) < ALLONGEMENT_COUCHE:
+        return False
+    grand_axe = vecteurs[:, 1]
+    i_bas = np.argmax(vs)
+    pied = pixel_vers_point(us[i_bas], vs[i_bas], 0.0, modele)
+    verticale = np.subtract(point_vers_pixel(*pied, 0.05, modele),
+                            point_vers_pixel(*pied, 0.0, modele))
+    verticale /= np.linalg.norm(verticale)
+    return abs(grand_axe @ verticale) < np.cos(np.radians(ECART_VERTICALE_DEG))
+
+
+def _localiser_debout(us, vs, modele: dict):
+    """(axe, hauteur, rayon) d'un objet debout, depuis son masque."""
     v_bas, v_haut = vs.max(), vs.min()
     u_bas = us[vs >= v_bas - 3].mean()
-    u_haut = us[vs <= v_haut + 3].mean()
 
     # Deux passes : la première sans rayon donne la hauteur, d'où la ligne
     # de mi-hauteur où mesurer la largeur ; la seconde corrige du rayon.
     rayon, hauteur = 0.0, 0.0
+    axe = None
     for _ in range(2):
         pied = np.array(pixel_vers_point(u_bas, v_bas, 0.0, modele))
         fond = _direction_horizontale(*pied, modele)
@@ -110,24 +164,77 @@ def localiser(masque: np.ndarray, modele: dict):
         droite = np.array(pixel_vers_point(ligne.max() + 1, v_milieu,
                                            hauteur / 2, modele))
         rayon = float(np.linalg.norm(droite - gauche)) / 2
+    return axe, hauteur, rayon
 
-    # Orientation : le contour ramené sur le plan du dessus. Un objet debout
-    # (plus haut que large) est rond vu d'en haut, sans orientation utile.
+
+def _trou(masque: np.ndarray):
+    """Centre (u, v) du plus grand trou du masque, s'il compte, sinon None."""
+    import cv2
+
+    contours, hierarchie = cv2.findContours(masque.astype(np.uint8),
+                                            cv2.RETR_CCOMP,
+                                            cv2.CHAIN_APPROX_SIMPLE)
+    if hierarchie is None:
+        return None
+    exterieur = max(cv2.contourArea(c) for c in contours)
+    trous = [c for c, h in zip(contours, hierarchie[0]) if h[3] >= 0]
+    if not trous:
+        return None
+    plus_grand = max(trous, key=cv2.contourArea)
+    if cv2.contourArea(plus_grand) < 0.01 * exterieur:   # vu en biais, petit
+        return None
+    moments = cv2.moments(plus_grand)
+    return moments["m10"] / moments["m00"], moments["m01"] / moments["m00"]
+
+
+def localiser(masque: np.ndarray, modele: dict):
+    """(x, y, hauteur, rayon, direction, forme, centre, trou) : le point à
+    saisir, et l'axe de l'objet avec le diamètre de son trou s'il est creux."""
+    vs, us = np.nonzero(masque)
+
+    if _est_couche(us, vs, modele):
+        # Couché : son épaisseur est à peu près sa largeur (un cylindre).
+        # Empreinte prise d'abord sur la table, puis à mi-épaisseur.
+        epaisseur = 0.0
+        for _ in range(2):
+            centre, _, largeur, angle = _rectangle(
+                pixels_vers_plan(us, vs, epaisseur / 2, modele))
+            epaisseur = largeur
+        return (float(centre[0]), float(centre[1]), epaisseur,
+                epaisseur / 2, angle, "couché",
+                (float(centre[0]), float(centre[1])), 0.0)
+
+    axe, hauteur, rayon = _localiser_debout(us, vs, modele)
+    dessus = pixels_vers_plan(us, vs, hauteur, modele)
+
+    # Creux (un anneau) : le masque a un trou. Son centre, ramené sur le plan
+    # du dessus, est l'axe de l'objet ; on pince le bord du côté du bras, en
+    # travers.
+    trou = _trou(masque)
+    if trou is not None:
+        axe = np.array(pixel_vers_point(*trou, hauteur, modele))
+        vers_bras = -axe / np.linalg.norm(axe)
+        relatifs = dessus - axe
+        le_long = relatifs @ vers_bras
+        travers = relatifs @ np.array([-vers_bras[1], vers_bras[0]])
+        bord = le_long[(np.abs(travers) < BANDE_BORD_M) & (le_long > 0)]
+        if len(bord):
+            interieur, exterieur = bord.min(), bord.max()
+            point = axe + vers_bras * (interieur + exterieur) / 2
+            tangente = float(np.arctan2(vers_bras[0], -vers_bras[1]))
+            return (float(point[0]), float(point[1]), hauteur,
+                    float(exterieur - interieur) / 2, tangente, "creux",
+                    (float(axe[0]), float(axe[1])), 2 * float(interieur))
+
+    # Orientation : l'empreinte sur le plan du dessus. Un objet plus haut
+    # que large est rond vu d'en haut, sans orientation utile.
     direction = None
     if hauteur < 2 * rayon * ALLONGEMENT_MIN:
-        contours, _ = cv2.findContours(masque.astype(np.uint8),
-                                       cv2.RETR_EXTERNAL,
-                                       cv2.CHAIN_APPROX_SIMPLE)
-        bord = max(contours, key=cv2.contourArea)[:, 0, :]
-        points = np.array([pixel_vers_point(u, v, hauteur, modele)
-                           for u, v in bord], dtype=np.float32)
-        (_, _), (a, b), angle_deg = cv2.minAreaRect(points)
-        if a < b:
-            a, b = b, a
-            angle_deg += 90.0
-        if b > 0 and a / b >= ALLONGEMENT_MIN:
-            direction = float(np.radians(angle_deg))
-    return float(axe[0]), float(axe[1]), hauteur, rayon, direction
+        _, longueur, largeur, angle = _rectangle(dessus)
+        if largeur > 0 and longueur / largeur >= ALLONGEMENT_MIN:
+            direction = angle
+    return (float(axe[0]), float(axe[1]), hauteur, rayon, direction, "debout",
+            (float(axe[0]), float(axe[1])), 0.0)
 
 
 class DetecteurObjets:
@@ -150,7 +257,14 @@ class DetecteurObjets:
         manquants = [nom for nom, f in zip(self.noms, fichiers)
                      if not f.exists()]
         if manquants:
-            nouveaux = self.reseau.get_text_pe(manquants)
+            # Ultralytics télécharge MobileCLIP dans le dossier courant s'il
+            # ne l'y trouve pas : on se place à côté de celui déjà présent.
+            dossier = os.getcwd()
+            os.chdir(DOSSIER_MODELES)
+            try:
+                nouveaux = self.reseau.get_text_pe(manquants)
+            finally:
+                os.chdir(dossier)
             for i, nom in enumerate(manquants):
                 torch.save(nouveaux[:, i:i + 1].clone(),
                            DOSSIER_TEXTES / f"{nom.replace(' ', '_')}.pt")
@@ -172,13 +286,15 @@ class DetecteurObjets:
                 resultat.boxes.cls.tolist(), resultat.boxes.conf.tolist()):
             if masque.sum() < 50:
                 continue
-            x, y, hauteur, rayon, direction = localiser(masque, modele)
+            (x, y, hauteur, rayon, direction, forme, centre,
+             trou) = localiser(masque, modele)
             if hauteur >= HAUTEUR_MAX_M - 1e-3:
                 continue
             if filtre is not None and not filtre(x, y):
                 continue
             objets.append(Objet(self.noms[int(classe)], float(confiance),
-                                x, y, hauteur, rayon, direction, masque))
+                                x, y, hauteur, rayon, direction, forme,
+                                masque, centre, trou))
         objets.sort(key=lambda o: o.confiance, reverse=True)
         return objets
 
@@ -210,9 +326,12 @@ def main():
     for o in objets:
         orientation = "rond" if o.direction is None \
             else f"axe à {np.degrees(o.direction):+.0f}°"
-        print(f"{o.nom} ({o.confiance:.2f}) : ({o.x:+.3f}, {o.y:+.3f}), "
-              f"hauteur {o.hauteur * 100:.1f} cm, diamètre "
-              f"{o.rayon * 200:.1f} cm, {orientation}")
+        print(f"{o.nom} ({o.confiance:.2f}), {o.forme} : saisie en "
+              f"({o.x:+.3f}, {o.y:+.3f}), hauteur {o.hauteur * 100:.1f} cm, "
+              f"largeur {o.rayon * 200:.1f} cm, {orientation}")
+        if args.sortie:
+            u, v = point_vers_pixel(o.x, o.y, o.hauteur_saisie, modele)
+            cv2.circle(image, (int(u), int(v)), 5, (0, 255, 0), -1)
         if args.sortie:
             contours, _ = cv2.findContours(o.masque.astype(np.uint8),
                                            cv2.RETR_EXTERNAL,
