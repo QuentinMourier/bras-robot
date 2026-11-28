@@ -24,11 +24,16 @@ du protocole série et de l'URDF officiel, pour comprendre chaque maillon.
 
 ## Ce que ça fait
 
-Un objet est posé sur la table. La caméra le repère, son modèle étalonné convertit
-le pixel en position dans le repère du bras, à la hauteur de l'objet, la cinématique inverse calcule les
-angles, et une boucle d'asservissement à 50 Hz amène la pince dessus sans
-à-coup. Sur commande, les mors s'orientent perpendiculairement à l'objet et le
-saisissent.
+Un objet est posé sur la table. La caméra le repère, son modèle étalonné
+convertit le pixel en position dans le repère du bras, à la hauteur de l'objet,
+et la pince plonge dessus par le haut. À la pré-saisie, la caméra regarde la
+pince elle-même et corrige sa position au millimètre ; puis elle descend
+lentement, saisit, soulève, transporte, et repose l'objet en sentant la table
+dans la charge des moteurs.
+
+Une tournée de cinq déplacements d'un stick de 2 cm de diamètre, debout, à
+travers la table et retour : **5 sur 5, déposes à 3-7 mm** de l'endroit visé,
+environ 23 s par déplacement.
 
 Le bras peut aussi suivre une cible mobile en direct, la pince se tenant en
 retrait de quelques centimètres.
@@ -70,10 +75,11 @@ materiel/        le bras, réel ou simulé
 vision/          les yeux
   camera.py        accès caméra, partagé par tout le reste
   detection.py     repérage par couleur, position ET orientation
-  etalonnage_3d.py  étalonnage œil-main automatique, modèle de caméra 3D
+  etalonnage_3d.py  étalonnage automatique : caméra, pastilles, zéros du bras
 
 apps/            les applications
-  suivi.py         suit une cible en direct, la saisit sur commande
+  suivi.py         suit une cible en direct ; saisie et dépose
+  tournee.py       prise-dépose en boucle sur plusieurs emplacements
 ```
 
 Le point qui tient l'ensemble est `materiel/interface.py` : une interface
@@ -125,9 +131,33 @@ caméra.
 pointée à la main, affichait 6,5 mm d'erreur, mais sur les points mêmes qui
 avaient servi à l'ajuster ; en validation croisée, c'était **9,8 mm**. Et la
 parallaxe d'un objet 3 cm plus bas que le plan étalonné valait **27 à 30 mm**.
-Le modèle de caméra 3D qui l'a remplacé, relevé automatiquement sur 69 poses,
-donne **2,5 mm** de médiane en validation croisée (90 % des points sous 7 mm),
-quelle que soit la hauteur de l'objet.
+Le modèle de caméra 3D qui l'a remplacé, relevé automatiquement, donne
+aujourd'hui **1,4 mm** de médiane en validation croisée (90 % des points sous
+3,1 mm), quelle que soit la hauteur de l'objet.
+
+**Des zéros d'articulation supposés, pas mesurés.** Le zéro de chaque axe était
+déduit du milieu de sa course, en supposant l'URDF symétrique. L'étalonnage les
+mesure désormais : coude décalé de **-5,8°**, épaule -2,4°, roulis -2,4°.
+Le point de préhension semblait à 2,3 cm du bout des mors ; une fois les zéros
+corrigés, il n'en est plus qu'à 3 mm. Le défaut n'était pas dans l'URDF.
+
+**Un bras qui se retourne, chaque axe dans ses butées.** Une gommette bleue sur
+le socle a été prise pour la cible ; la saisie a envoyé le bras par-dessus son
+socle jusqu'au mur. Les butées bornent chaque axe séparément, et l'épaule a le
+droit d'aller à +142°. La posture entière est maintenant vérifiée à chaque
+cycle (59 µs) : aucun maillon derrière le socle ni sous la table.
+
+**Sentir la table.** Déposé à vitesse normale, le stick était renversé : le bras
+forçait contre la table et tremblait en lâchant. La dépose descend maintenant
+lentement et s'immobilise au contact, lu dans la charge de l'épaule et du
+coude (une chute d'environ 40 ‰). Piège : la simple mise en mouvement fait
+sauter la charge autant qu'un contact ; la détection n'est armée qu'à 1,2 cm
+de la hauteur attendue, en plein mouvement régulier.
+
+**Réfléchir moins longtemps.** Planifier une saisie demandait ~100
+résolutions de cinématique inverse (1 s) : l'IK orientée, surcontrainte,
+n'atteint jamais son seuil d'arrêt et essayait ses six points de départ à
+chaque appel. Avec un bon point de départ, un seul suffit : **55-90 ms**.
 
 ---
 
@@ -135,25 +165,31 @@ quelle que soit la hauteur de l'objet.
 
 La caméra dit « objet au pixel (712, 383) », le bras va en mètres. Pour relier
 les deux, la méthode habituelle est d'imprimer un damier. Ici, **le bras est sa
-propre mire** : une pastille verte est collée au bout d'un mors, le bras la
-promène sur une grille en 3D, et à chaque pose on relève les angles réellement
-lus sur les servos et la position de la pastille dans l'image. Une soixantaine
-de poses en une dizaine de minutes, sans intervention.
+propre mire** : une pastille verte au bout du mors fixe, une rose au bout du
+mors mobile, et le bras les promène sur une grille en 3D — dont des postures de
+saisie, poignet plongeant et roulis d'un quart de tour. À chaque pose on relève
+les degrés réellement lus sur les servos et les pastilles dans l'image. Cent
+dix poses en une douzaine de minutes, sans intervention.
 
 C'est même préférable à une mire : celle-ci donne la relation caméra ↔ mire,
 qu'il reste à relier au bras, alors qu'on mesure ici directement la relation
 caméra ↔ bras.
 
 On en tire un modèle de caméra complet — focale, centre optique, position et
-orientation dans le repère du bras — et la position de la pastille sur la
-pince, qu'il n'a donc pas fallu mesurer. Un pixel devient un rayon, coupé avec
-le plan de la hauteur de l'objet : la parallaxe disparaît.
+orientation dans le repère du bras —, la position des deux pastilles sur la
+pince, qu'il n'a donc pas fallu mesurer, et **les décalages de zéro des axes 2
+à 5** : le bras apprend ses propres défauts. Ils ne sont retenus que s'ils
+améliorent la prédiction de poses jamais vues (validation croisée), et vont
+dans `decalages_articulaires.json`, que `materiel/etalonnage.py` charge. Un
+pixel devient un rayon, coupé avec le plan de la hauteur de l'objet : la
+parallaxe disparaît.
 
 ```bash
 python -m vision.etalonnage_3d cadrage    # la zone tient-elle dans le champ ?
 python -m vision.etalonnage_3d capturer   # le bras parcourt une grille 3D
 python -m vision.etalonnage_3d ajuster    # modèle + erreur en validation croisée
 python -m apps.suivi --couleur rouge --hauteur 0.10   # objet à 10 cm de haut
+python -m apps.tournee --couleur bleu --hauteur 0.055 # prise-dépose en boucle
 ```
 
 ---
@@ -175,7 +211,12 @@ Faire aller un bras plus vite ne doit pas le rendre moins prudent.
   depuis n'importe quelle session, sans toucher au bus série — deux processus
   qui émettent sur une liaison demi-duplex se brouilleraient.
 - Une cible que le bras ne peut pas atteindre est **ignorée**, et non approchée
-  au plus près.
+  au plus près ; une cible hors de la **zone de travail** (la zone étalonnée)
+  aussi.
+- **Posture entière vérifiée à chaque cycle** : aucun maillon derrière le
+  socle, rien sous la table, quel que soit le mode de pilotage.
+- Une saisie dont la cinématique inverse est imprécise ou la posture
+  douteuse est **abandonnée**, jamais tentée « quand même ».
 
 ---
 
@@ -194,6 +235,7 @@ venv/bin/python comprendre_simulation.py        # comment tout cela fonctionne
 venv/bin/python -m materiel.test_servos scan
 venv/bin/python -m materiel.pilote              # pilotage au clavier
 venv/bin/python -m apps.suivi --couleur rouge   # suivi et saisie
+venv/bin/python -m apps.tournee                 # prise-dépose en boucle
 ```
 
 `comprendre_simulation.py` est une leçon exécutable en cinq étapes : l'état, la
@@ -211,7 +253,17 @@ marche pas.
   désigne un rayon, pas un point : c'est la hauteur donnée par `--hauteur` qui
   lève l'ambiguïté. Une hauteur fausse décale la position estimée.
 - **Le bras s'affaisse sous son poids.** La boucle pilote des angles commandés,
-  et le bras réel s'arrête jusqu'à 1,5 cm plus bas selon la posture.
+  et le bras réel s'arrête jusqu'à 1,5 cm plus bas selon la posture. La
+  correction visuelle à la pré-saisie le rattrape pour la saisie.
+- **L'approche n'est pas verticale** : 70° depuis l'horizontale, la verticale
+  saturant le poignet sur une bonne partie de la zone. Un objet haut et étroit
+  est pincé un peu de biais.
+- **La table est sentie 2 à 6 mm après le contact**, et pas toujours (une
+  dépose sur cinq) : la charge lue est grossière. Sans conséquence pour des
+  objets légers, qui glissent un peu dans la pince ; on lâche au plus 1 cm
+  sous la hauteur prévue.
+- **Le modèle de caméra et les zéros appris vont ensemble** : refaire
+  `capturer` puis `ajuster` met les deux à jour.
 - **La simulation ignore la physique.** Ni gravité, ni contact, ni couple : elle
   valide la géométrie et la logique, jamais la sûreté. Une trajectoire validée
   en simulation peut traverser la table.
@@ -228,10 +280,10 @@ marche pas.
 
 ## Ce qui reste à faire
 
-- Asservissement visuel en fin d'approche : corriger l'écart pince ↔ objet
-  directement dans l'image, avec la pastille de la pince
-- Détection par apprentissage plutôt que par couleur
-- Séquence de saisie complète autonome, du repérage à la dépose
+- Approche la plus verticale possible selon l'emplacement, pour que l'objet
+  ne pivote pas dans la pince
+- Détection par apprentissage plutôt que par couleur, et hauteur de l'objet
+  estimée plutôt que donnée
 
 ---
 

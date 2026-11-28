@@ -25,10 +25,15 @@ sont en français.)*
 
 ## What it does
 
-An object sits on the table. The camera finds it, its calibrated model turns the
-pixel into a position in the arm's frame at the object's height, inverse kinematics computes the joint
-angles, and a 50 Hz control loop brings the gripper onto it without a single
-jolt. On command, the jaws rotate perpendicular to the object and close on it.
+An object sits on the table. The camera finds it, its calibrated model turns
+the pixel into a position in the arm's frame at the object's height, and the
+gripper dives onto it from above. At the pre-grasp the camera looks at the
+gripper itself and corrects its position to the millimetre; then it descends
+slowly, grasps, lifts, carries, and sets the object down by feeling the table
+through the motors' load.
+
+A tour of five moves of a standing 2 cm-wide stick across the table and back:
+**5 out of 5, placed within 3-7 mm** of the target, about 23 s per move.
 
 The arm can also track a moving target live, holding the gripper a couple of
 centimetres short of it.
@@ -69,10 +74,11 @@ materiel/        the arm, real or simulated
 vision/          the eyes
   camera.py        camera access, shared by everything else
   detection.py     colour tracking, position AND orientation
-  etalonnage_3d.py  automatic hand-eye calibration, 3D camera model
+  etalonnage_3d.py  automatic calibration: camera, markers, arm zero offsets
 
 apps/            applications
-  suivi.py         tracks a target live, grasps it on command
+  suivi.py         tracks a target live; grasping and placing
+  tournee.py       pick-and-place loop over several spots
 ```
 
 What holds it together is `materiel/interface.py`: an abstract interface of five
@@ -122,8 +128,32 @@ fixed a framing problem without touching the camera.
 homography, reported 6.5 mm of error, but on the very points used to fit it;
 cross-validation gave **9.8 mm**. And the parallax from an object 3 cm below the
 calibrated plane was **27 to 30 mm**. The 3D camera model that replaced it,
-collected automatically over 69 poses, gives a **2.5 mm** cross-validated median
-(90 % of points under 7 mm), whatever the object's height.
+collected automatically, now gives a **1.4 mm** cross-validated median (90 % of
+points under 3.1 mm), whatever the object's height.
+
+**Joint zeros assumed, not measured.** Each axis's zero was derived from the
+middle of its travel, assuming the URDF symmetric. Calibration now measures
+them: elbow off by **-5.8°**, shoulder -2.4°, wrist roll -2.4°. The grasp point
+seemed to sit 2.3 cm from the jaw tips; with the zeros corrected it is 3 mm
+away. The URDF was not at fault.
+
+**An arm that flips over, every axis within its limits.** A blue sticker on the
+base was taken for the target, and the grasp sent the arm over its own base
+into the wall. Joint limits bound each axis separately, and the shoulder may go
+to +142°. The whole posture is now checked every cycle (59 µs): no link behind
+the base, nothing below the table.
+
+**Feeling the table.** Placed at normal speed, the stick got knocked over: the
+arm pushed against the table and shook as it let go. Placing now descends
+slowly and freezes on contact, read from the shoulder and elbow load (a drop of
+about 40 ‰). The trap: merely starting to move makes the load jump as much as a
+contact does, so detection is armed only within 1.2 cm of the expected height,
+mid-motion.
+
+**Thinking less.** Planning a grasp took ~100 inverse-kinematics solves (1 s):
+the over-constrained oriented IK never reaches its early-exit threshold and
+tried all six starting points on every call. From a good starting point one is
+enough: **55-90 ms**.
 
 ---
 
@@ -131,25 +161,31 @@ collected automatically over 69 poses, gives a **2.5 mm** cross-validated median
 
 The camera says "object at pixel (712, 383)"; the arm works in metres. The usual
 way to bridge the two is to print a checkerboard. Here, **the arm is its own
-calibration target**: a green marker is stuck to the tip of one jaw, the arm
-walks it through a 3D grid, and at each pose the joint angles actually read
-from the servos are recorded alongside the marker's position in the image.
-Some sixty poses in about ten minutes, unattended.
+calibration target**: a green marker on the fixed jaw tip, a pink one on the
+moving jaw, and the arm walks them through a 3D grid — including grasp
+postures, wrist diving and rolled a quarter turn. At each pose the servo
+readings and the markers' image positions are recorded. A hundred and ten
+poses in about twelve minutes, unattended.
 
 This is actually preferable to a printed target: that would give you the
 camera ↔ target relationship, which still has to be tied back to the arm,
 whereas this measures the camera ↔ arm relationship directly.
 
 From this comes a full camera model — focal length, optical centre, position
-and orientation in the arm's frame — plus the marker's position on the gripper,
-which therefore never had to be measured. A pixel becomes a ray, intersected
-with the plane at the object's height: parallax disappears.
+and orientation in the arm's frame —, both markers' positions on the gripper,
+which therefore never had to be measured, and **the zero offsets of axes 2 to
+5**: the arm learns its own defects. They are kept only if they improve the
+prediction of unseen poses (cross-validation), and go into
+`decalages_articulaires.json`, which `materiel/etalonnage.py` loads. A pixel
+becomes a ray, intersected with the plane at the object's height: parallax
+disappears.
 
 ```bash
 python -m vision.etalonnage_3d cadrage    # does the work area fit in frame?
 python -m vision.etalonnage_3d capturer   # the arm walks a 3D grid
 python -m vision.etalonnage_3d ajuster    # model + cross-validated error
 python -m apps.suivi --couleur rouge --hauteur 0.10   # object 10 cm tall
+python -m apps.tournee --couleur bleu --hauteur 0.055 # pick-and-place loop
 ```
 
 ---
@@ -170,7 +206,11 @@ Making an arm faster must not make it less careful.
   arm from any session without touching the serial bus — two processes
   transmitting on a half-duplex line would garble each other.
 - A target the arm cannot reach is **ignored**, not approached as closely as
-  possible.
+  possible; so is one outside the **work area** (the calibrated zone).
+- **The whole posture is checked every cycle**: no link behind the base,
+  nothing below the table, whatever the control mode.
+- A grasp whose inverse kinematics is imprecise or whose posture is doubtful
+  is **abandoned**, never attempted "anyway".
 
 ---
 
@@ -190,6 +230,7 @@ venv/bin/python comprendre_simulation.py        # how all of this works
 venv/bin/python -m materiel.test_servos scan
 venv/bin/python -m materiel.pilote              # keyboard jogging
 venv/bin/python -m apps.suivi --couleur rouge   # tracking and grasping
+venv/bin/python -m apps.tournee                 # pick-and-place loop
 ```
 
 `comprendre_simulation.py` is a runnable lesson in five steps: state, forward
@@ -206,7 +247,17 @@ Stated plainly, because they decide what works and what does not.
   a ray, not a point; the height given by `--hauteur` resolves the ambiguity.
   A wrong height shifts the estimated position.
 - **The arm sags under its own weight.** The loop drives commanded angles, and
-  the real arm stops up to 1.5 cm lower depending on posture.
+  the real arm stops up to 1.5 cm lower depending on posture. The visual
+  correction at the pre-grasp makes up for it when grasping.
+- **The approach is not vertical**: 70° from horizontal, vertical saturating
+  the wrist over much of the area. A tall narrow object is pinched slightly
+  askew.
+- **The table is felt 2 to 6 mm after contact**, and not always (one placing
+  in five): the load reading is coarse. Harmless for light objects, which
+  slide a little in the gripper; release happens at most 1 cm below the
+  expected height.
+- **The camera model and the learned zeros go together**: rerunning
+  `capturer` then `ajuster` updates both.
 - **The simulation ignores physics.** No gravity, no contact, no torque: it
   validates geometry and logic, never safety. A trajectory validated in
   simulation can pass straight through the table.
@@ -222,10 +273,10 @@ Stated plainly, because they decide what works and what does not.
 
 ## Next
 
-- Visual servoing at the end of the approach: correct the gripper ↔ object
-  offset directly in the image, using the gripper's marker
-- Learned detection instead of colour thresholding
-- A fully autonomous grasp sequence, from spotting to placing
+- The most vertical approach each spot allows, so the object does not pivot
+  in the gripper
+- Learned detection instead of colour thresholding, and the object's height
+  estimated rather than given
 
 ---
 
