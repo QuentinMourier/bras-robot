@@ -59,6 +59,15 @@ SURFACE_MIN_PASTILLE = 12   # px : la pastille ne fait que 25 px pince au loin
 DELAI_POSE = 0.8            # s : laisser le bras se poser avant de lire
 ROULIS_ALTERNES_DEG = (0.0, 30.0, -30.0)
 
+# Poses « de saisie » : approche plongeante et roulis d'un quart de tour,
+# comme `apps.suivi.attraper`, à +/- 30° près. Sans elles, l'étalonnage ne voit
+# le roulis qu'entre -37° et +23° et ne peut rien dire de son zéro là où il
+# sert vraiment.
+ROULIS_SAISIE_DEG = (-30.0, 0.0, 30.0)     # autour du quart de tour
+X_SAISIE = (0.19, 0.29, 3)
+Y_SAISIE = (-0.13, 0.05, 3)
+Z_SAISIE = (0.06, 0.10)
+
 # Grille par défaut, vérifiée par `cadrage` le 27 novembre
 # 2026 : la pastille reste dans le champ, loin du portable posé à droite et de
 # la multiprise côté mur. Pas sous 5 cm : le point visé est le point de
@@ -69,15 +78,26 @@ Z_DEFAUT = (0.05, 0.09, 0.13)
 
 
 # ----------------------------------------------------------------------
-# Le modèle de caméra
+# Le modèle : caméra, pastilles, et défauts du bras
 # ----------------------------------------------------------------------
 #
 # Paramètres, dans l'ordre du vecteur ajusté :
 #   f, cx, cy          focale (px, pixels carrés) et centre optique
 #   k1, k2             distorsion radiale
 #   rvec (3), tvec (3) pose du repère du bras dans celui de la caméra
-#   pastille (3)       position de la pastille dans le repère de la pince (m)
-N_PARAMS = 14
+#   verte (3)          pastille du mors fixe, repère de la pince (m)
+#   rose (3)           pastille du mors mobile, pince OUVERTE, même repère
+#   d2, d3, d4, d5     décalages de zéro des axes 2 à 5 (rad)
+#
+# Les décalages de zéro sont ce que l'étalonnage apprend du bras lui-même.
+# Le zéro de chaque axe a été déduit du milieu de sa course mesurée à la main
+# (materiel/etalonnage.py), ce qui suppose l'URDF symétrique : une hypothèse,
+# pas une mesure. Pour le roulis, l'écart s'est vu le 28 novembre 2026 : à la
+# pré-saisie, roulis d'un quart de tour, la pastille était à 2 cm de l'endroit
+# prévu. L'axe 1 n'a pas de décalage : tourner tout le bras autour de la
+# verticale revient à tourner la caméra autour de lui, que rvec absorbe déjà.
+N_PARAMS = 21
+I_VERTE, I_ROSE, I_DECALAGES = slice(11, 14), slice(14, 17), slice(17, 21)
 
 # La distorsion est gardée dans le modèle mais figée à zéro. Mesuré sur le
 # relevé du 27 novembre 2026 (68 poses), en validation croisée : k1+k2 donne
@@ -85,14 +105,16 @@ N_PARAMS = 14
 # réclament pas — la pastille ne couvre que la moitié gauche de l'image — et
 # l'ajustement libre sortait k2 = +2,8, valeur absurde qui ferait diverger le
 # modèle dès qu'on s'écarte de la zone relevée.
-LIBRES = np.array([i for i in range(N_PARAMS) if i not in (3, 4)])
+FIGES_TOUJOURS = (3, 4)
+
+DECALAGE_MAX_RAD = np.radians(15.0)   # au-delà, un défaut d'assemblage, pas de zéro
 
 
 def _deplier(p):
     f, cx, cy, k1, k2 = p[:5]
     K = np.array([[f, 0, cx], [0, f, cy], [0, 0, 1.0]])
     dist = np.array([k1, k2, 0.0, 0.0, 0.0])
-    return K, dist, p[5:8], p[8:11], p[11:14]
+    return K, dist, p[5:8], p[8:11], p[I_VERTE]
 
 
 def _points_pastille(poses, pastille):
@@ -102,57 +124,142 @@ def _points_pastille(poses, pastille):
         np.array([T @ homogene for T in poses])[:, :3])
 
 
-def _projeter(p, poses):
+def _poses(angles, decalages, sens_roulis=1.0):
+    """Repère de la pince pour chaque jeu de 5 angles, défauts du bras compris."""
+    from cinematique.ik import bras as chaine
+
+    corriges = np.array(angles, dtype=float)
+    corriges[:, 4] *= sens_roulis
+    corriges[:, 1:] += decalages
+    return np.array([chaine.forward_kinematics(np.array([0.0, *a, 0.0]))
+                     for a in corriges])
+
+
+def _projeter_points(p, points):
     import cv2
 
-    K, dist, rvec, tvec, pastille = _deplier(p)
-    points = _points_pastille(poses, pastille)
+    K, dist, rvec, tvec, _ = _deplier(p)
     pixels, _ = cv2.projectPoints(points, rvec, tvec, K, dist)
     return pixels.reshape(-1, 2)
 
 
-def _ajuster(poses, pixels, depart):
-    """Moindres carrés robustes sur l'erreur de reprojection, en pixels."""
+def _projeter(p, poses, pastille=None):
+    """Pixels d'une pastille (la verte par défaut) dans chaque pose."""
+    pastille = p[I_VERTE] if pastille is None else pastille
+    return _projeter_points(p, _points_pastille(poses, pastille))
+
+
+class Observations:
+    """Ce que l'ajustement doit expliquer : angles lus, et pixels vus."""
+
+    def __init__(self, angles, verts, roses, sens_roulis=1.0):
+        self.angles = np.asarray(angles, dtype=float)
+        self.verts = np.asarray(verts, dtype=float)      # nan si non vue
+        self.roses = np.asarray(roses, dtype=float)
+        self.sens_roulis = sens_roulis
+
+    def __len__(self):
+        return len(self.angles)
+
+    def sous_ensemble(self, indices):
+        return Observations(self.angles[indices], self.verts[indices],
+                            self.roses[indices], self.sens_roulis)
+
+    def residus(self, p):
+        poses = _poses(self.angles, p[I_DECALAGES], self.sens_roulis)
+        morceaux = []
+        for pixels, pastille in ((self.verts, p[I_VERTE]),
+                                 (self.roses, p[I_ROSE])):
+            vus = ~np.isnan(pixels[:, 0])
+            if vus.any():
+                morceaux.append((_projeter(p, poses[vus], pastille)
+                                 - pixels[vus]).ravel())
+        return np.concatenate(morceaux)
+
+
+def _libres(obs, decalages: bool):
+    figes = set(FIGES_TOUJOURS)
+    if np.isnan(obs.roses[:, 0]).all():
+        figes |= set(range(I_ROSE.start, I_ROSE.stop))
+    if not decalages:
+        figes |= set(range(I_DECALAGES.start, I_DECALAGES.stop))
+    return np.array([i for i in range(N_PARAMS) if i not in figes])
+
+
+def _ajuster(obs, depart, decalages: bool = True, libres=None):
+    """Moindres carrés robustes sur l'erreur de reprojection, en pixels.
+
+    `libres` restreint au besoin les paramètres ajustés (indices du vecteur).
+    """
     from scipy.optimize import least_squares
 
     complet = np.array(depart, dtype=float)
+    libres = _libres(obs, decalages) if libres is None else np.asarray(libres)
+    bas = np.full(len(libres), -np.inf)
+    haut = np.full(len(libres), np.inf)
+    for j, i in enumerate(libres):
+        if I_DECALAGES.start <= i < I_DECALAGES.stop:
+            bas[j], haut[j] = -DECALAGE_MAX_RAD, DECALAGE_MAX_RAD
+    complet[libres] = np.clip(complet[libres], bas, haut)
 
-    def residus(libres):
-        complet[LIBRES] = libres
-        return (_projeter(complet, poses) - pixels).ravel()
+    def residus(valeurs):
+        complet[libres] = valeurs
+        return obs.residus(complet)
 
-    resultat = least_squares(residus, complet[LIBRES], loss="soft_l1",
-                             f_scale=2.0, x_scale="jac")
-    complet[LIBRES] = resultat.x
+    resultat = least_squares(residus, complet[libres], loss="soft_l1",
+                             f_scale=2.0, x_scale="jac", bounds=(bas, haut))
+    complet[libres] = resultat.x
     return complet
 
 
-def _depart(poses, pixels, taille_image):
-    """Point de départ : PnP avec une focale supposée, pastille au centre.
+def _depart(obs, taille_image):
+    """Point de départ, en deux temps : la caméra, puis la pastille rose.
 
-    Deux focales sont essayées, celles du Camera Module 3 standard (~940 px
-    sur 1280 de large) et grand angle (~550 px) : on ne sait pas laquelle est
-    montée, et l'ajustement part mal d'une focale fausse d'un facteur deux.
+    1. PnP sur la seule pastille verte, focale supposée. Deux focales sont
+       essayées, celles du Camera Module 3 standard (~940 px sur 1280 de large)
+       et grand angle (~550 px) : l'ajustement part mal d'une focale fausse
+       d'un facteur deux.
+    2. La caméra figée, la pastille rose seule, depuis plusieurs points de
+       départ autour de la verte. Tout ajuster d'un coup avec une pastille rose
+       placée au hasard a divergé le 28 novembre 2026 (focale de 107 px).
     """
     import cv2
 
     largeur, hauteur = taille_image
+    vertes = Observations(obs.angles, obs.verts,
+                          np.full_like(obs.roses, np.nan), obs.sens_roulis)
+    vus = ~np.isnan(obs.verts[:, 0])
+    poses = _poses(obs.angles[vus], np.zeros(4), obs.sens_roulis)
+    points = _points_pastille(poses, np.zeros(3))
     meilleur, meilleure_erreur = None, np.inf
     for focale in (940.0, 550.0):
         K = np.array([[focale, 0, largeur / 2], [0, focale, hauteur / 2],
                       [0, 0, 1.0]])
-        points = _points_pastille(poses, np.zeros(3))
-        ok, rvec, tvec, _ = cv2.solvePnPRansac(points, pixels, K, None,
+        ok, rvec, tvec, _ = cv2.solvePnPRansac(points, obs.verts[vus], K, None,
                                                reprojectionError=25.0)
         if not ok:
             continue
-        p = np.concatenate([[focale, largeur / 2, hauteur / 2, 0.0, 0.0],
-                            rvec.ravel(), tvec.ravel(), np.zeros(3)])
-        p = _ajuster(poses, pixels, p)
-        erreur = np.median(np.linalg.norm(_projeter(p, poses) - pixels, axis=1))
+        p = np.zeros(N_PARAMS)
+        p[:3] = focale, largeur / 2, hauteur / 2
+        p[5:8], p[8:11] = rvec.ravel(), tvec.ravel()
+        p = _ajuster(vertes, p, decalages=False)
+        erreur = np.median(np.abs(vertes.residus(p)))
         if erreur < meilleure_erreur:
             meilleur, meilleure_erreur = p, erreur
-    return meilleur
+    if meilleur is None or np.isnan(obs.roses[:, 0]).all():
+        return meilleur
+
+    roses = Observations(obs.angles, np.full_like(obs.verts, np.nan),
+                         obs.roses, obs.sens_roulis)
+    libres = np.arange(I_ROSE.start, I_ROSE.stop)
+    essais = []
+    for depart in ((-0.03, 0, 0), (0.03, 0, 0), (0, -0.03, 0), (0, 0.03, 0),
+                   (-0.03, 0, -0.03), (-0.03, 0, 0.03), (0, 0, -0.05)):
+        q = meilleur.copy()
+        q[I_ROSE] = meilleur[I_VERTE] + np.array(depart)
+        q = _ajuster(roses, q, decalages=False, libres=libres)
+        essais.append((np.median(np.abs(roses.residus(q))), q))
+    return min(essais, key=lambda e: e[0])[1]
 
 
 def charger_modele(dossier: Path = DOSSIER_DEFAUT) -> dict:
@@ -316,59 +423,104 @@ def grille_3d(x_spec, y_spec, hauteurs):
     return points
 
 
+def poses_de_saisie(x_spec, y_spec, hauteurs, roulis_deg=ROULIS_SAISIE_DEG):
+    """Postures de saisie atteignables et sûres : [(x, y, z, 5 angles)]."""
+    from cinematique.ik import (angles_pour_oriente, angles_utiles,
+                                direction_approche_par_dessus, position_de)
+    from cinematique.securite import posture_sure
+    from materiel.etalonnage import (AXES_BRAS, ZERO_DEG, angles_vers_degres,
+                                     limiter, servo_vers_urdf)
+
+    poses = []
+    for z in hauteurs:
+        for x, y in grille_atteignable(x_spec, y_spec, z):
+            direction = direction_approche_par_dessus(x, y)
+            for decalage in roulis_deg:
+                depart = np.zeros(7)
+                depart[5] = servo_vers_urdf(5, ZERO_DEG[5] - 90.0 + decalage)
+                solution = angles_pour_oriente(x, y, z, direction,
+                                               angles_initiaux=depart)
+                angles = angles_utiles(solution)
+                degres = angles_vers_degres(angles)
+                if np.linalg.norm(position_de(solution) - (x, y, z)) > 0.015 \
+                        or any(limiter(sid, degres[sid])[1] for sid in AXES_BRAS) \
+                        or not posture_sure(angles)[0]:
+                    continue
+                poses.append((x, y, z, angles))
+    return poses
+
+
 def cmd_capturer(args):
-    """Promène la pastille dans l'espace et relève angles réels et pixels."""
+    """Promène les pastilles dans l'espace et relève angles réels et pixels."""
     import cv2
 
-    from materiel.approche import (aller_asservi, aller_au_repos_asservi,
+    from materiel.approche import (aller_angles_asservi, aller_asservi,
+                                   aller_au_repos_asservi,
                                    revenir_au_neutre_asservi)
     from materiel.asservissement import asservissement_pour
-    from materiel.etalonnage import AXES_BRAS, degres_vers_angles
+    from materiel.etalonnage import (AXES_BRAS, angles_vers_degres,
+                                     degres_vers_angles)
     from materiel.servos import BrasServos
     from vision.camera import Camera
     from vision.detection import DetecteurCouleur
 
     dossier = Path(args.dossier)
     dossier.mkdir(parents=True, exist_ok=True)
-    points = grille_3d(args.x, args.y, args.z)
-    print(f"{len(points)} poses atteignables sur {len(args.z)} hauteurs.\n")
+    taches = [(x, y, z, None) for x, y, z in grille_3d(args.x, args.y, args.z)]
+    if not args.sans_saisie:
+        taches += poses_de_saisie(X_SAISIE, Y_SAISIE, Z_SAISIE)
+    print(f"{len(taches)} poses, dont "
+          f"{sum(1 for t in taches if t[3] is not None)} de saisie.\n")
 
-    detecteur = DetecteurCouleur(COULEUR_PASTILLE,
-                                 surface_min=SURFACE_MIN_PASTILLE)
+    verte = DetecteurCouleur("pastille", surface_min=SURFACE_MIN_PASTILLE)
+    rose = DetecteurCouleur("rose", surface_min=SURFACE_MIN_PASTILLE)
     bras = BrasServos(args.port, bavard=False)
     releves = []
     try:
         with Camera() as camera, asservissement_pour(bras) as asser:
+            # Pince ouverte de bout en bout : c'est ainsi qu'elle arrive à la
+            # pré-saisie, et la pastille rose n'est rigide que pince figée.
+            bras.ouvrir_pince()
             consigne = asser.etat()["consigne_deg"]
             roulis_base = degres_vers_angles(
                 {sid: consigne[sid] for sid in AXES_BRAS})[4]
-            for i, (x, y, z) in enumerate(points):
-                roulis = roulis_base + np.radians(
-                    ROULIS_ALTERNES_DEG[i % len(ROULIS_ALTERNES_DEG)])
-                asser.tourner_poignet(roulis)
-                if not (aller_asservi(asser, x, y, z)
-                        or (revenir_au_neutre_asservi(asser)
-                            and aller_asservi(asser, x, y, z))):
+            for i, (x, y, z, angles) in enumerate(taches):
+                if angles is None:
+                    asser.tourner_poignet(roulis_base + np.radians(
+                        ROULIS_ALTERNES_DEG[i % len(ROULIS_ALTERNES_DEG)]))
+                    atteint = aller_asservi(asser, x, y, z) or (
+                        revenir_au_neutre_asservi(asser)
+                        and aller_asservi(asser, x, y, z))
+                else:
+                    atteint = aller_angles_asservi(asser,
+                                                   angles_vers_degres(angles))
+                if not atteint:
                     print(f"  {i:>3}. ({x:+.3f}, {y:+.3f}, {z:+.3f}) "
-                          "inatteignable, ignoré")
+                          "non atteint, ignoré")
                     if not asser.etat()["tourne"]:
                         print(f"Boucle arrêtée : {asser.motif_arret}")
                         break
                     continue
                 time.sleep(DELAI_POSE)
-                angles = bras.lire_positions()
+                degres = bras.degres_servo()
                 image = camera.capturer()
-                candidats = detecteur.detecter_plusieurs(image)
+                verts = verte.detecter_plusieurs(image)
+                roses = rose.detecter_plusieurs(image)
                 nom = f"p{i:03d}.jpg"
                 cv2.imwrite(str(dossier / nom), image)
                 releves.append({
                     "fichier": nom,
-                    "angles": [round(float(a), 5) for a in angles],
+                    "saisie": angles is not None,
+                    "degres": {str(sid): round(float(d), 3)
+                               for sid, d in degres.items()},
                     "candidats": [[round(c.u, 1), round(c.v, 1), round(c.aire)]
-                                  for c in candidats]})
-                vu = (f"pastille ({candidats[0].u:.0f}, {candidats[0].v:.0f})"
-                      if candidats else "pastille NON VUE")
-                print(f"  {i:>3}. ({x:+.3f}, {y:+.3f}, {z:+.3f})  {vu}")
+                                  for c in verts],
+                    "roses": [[round(c.u, 1), round(c.v, 1), round(c.aire)]
+                              for c in roses]})
+                print(f"  {i:>3}. ({x:+.3f}, {y:+.3f}, {z:+.3f})"
+                      f"{'  saisie' if angles is not None else ''}  "
+                      f"verte {'vue' if verts else 'NON VUE'}, "
+                      f"rose {'vue' if roses else 'NON VUE'}")
             aller_au_repos_asservi(asser)
     except KeyboardInterrupt:
         bras.stop()
@@ -377,126 +529,244 @@ def cmd_capturer(args):
         bras.close()
         # Enregistré même après une interruption : chaque pose coûte du temps.
         (dossier / FICHIER_RELEVE).write_text(json.dumps(
-            {"date": time.strftime("%Y-%m-%d %H:%M:%S"),
-             "couleur": COULEUR_PASTILLE, "points": releves},
+            {"date": time.strftime("%Y-%m-%d %H:%M:%S"), "points": releves},
             indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
     vus = sum(1 for r in releves if r["candidats"])
-    print(f"\n{len(releves)} poses relevées, pastille vue sur {vus}. "
-          f"Étape suivante :\n    venv/bin/python -m vision.etalonnage_3d ajuster")
+    roses_vues = sum(1 for r in releves if r["roses"])
+    print(f"\n{len(releves)} poses relevées, verte vue sur {vus}, rose sur "
+          f"{roses_vues}. Étape suivante :\n"
+          f"    venv/bin/python -m vision.etalonnage_3d ajuster")
     return 0
 
 
 # ----------------------------------------------------------------------
 # 2. Ajustement
 # ----------------------------------------------------------------------
-def _choisir_candidats(releves, predits=None):
+def _fond(candidats_par_pose, part: float = 0.3, rayon_px: float = 6.0):
+    """Pixels où une tache revient dans plus de `part` des poses : le décor.
+
+    La pince bouge d'une pose à l'autre, le décor non. Relevé du 28 novembre
+    2026 : dans 105 poses sur 111, la plus grosse tache « verte » était un
+    objet immobile en haut à droite de l'image.
+    """
+    tous = [np.array(c, dtype=float)[:, :2] for c in candidats_par_pose if c]
+    if not tous:
+        return np.zeros((0, 2))
+    points = np.vstack(tous)
+    fixes = []
+    for point in points:
+        if any(np.hypot(*(point - f)) < rayon_px for f in fixes):
+            continue
+        presences = sum(1 for c in tous
+                        if (np.linalg.norm(c - point, axis=1) < rayon_px).any())
+        if presences > part * len(candidats_par_pose):
+            fixes.append(point)
+    return np.array(fixes).reshape(-1, 2)
+
+
+def _choisir(candidats_par_pose, predits=None, fond=None):
     """Un pixel par pose : le plus gros candidat, ou le plus proche du modèle.
 
-    D'autres taches vertes traînent dans le champ (une touche du portable,
-    par exemple). Au premier passage on prend la plus grosse ; ensuite, celle
-    que le modèle déjà ajusté attend.
+    D'autres taches de la même couleur traînent dans le champ (une touche du
+    portable, un objet rose au fond). Celles du décor sont écartées d'emblée
+    (voir `_fond`). Au premier passage on prend la plus grosse des autres ;
+    ensuite, celle que le modèle déjà ajusté attend. nan si aucune.
     """
-    pixels = []
-    for i, releve in enumerate(releves):
-        candidats = np.array(releve["candidats"], dtype=float)
+    pixels = np.full((len(candidats_par_pose), 2), np.nan)
+    for i, candidats in enumerate(candidats_par_pose):
+        if not candidats:
+            continue
+        candidats = np.array(candidats, dtype=float)[:, :2]
+        if fond is not None and len(fond):
+            candidats = candidats[[np.min(np.linalg.norm(fond - c, axis=1))
+                                   >= 6.0 for c in candidats]]
+            if not len(candidats):
+                continue
         if predits is None:
-            pixels.append(candidats[0, :2])
+            pixels[i] = candidats[0]
         else:
-            ecarts = np.linalg.norm(candidats[:, :2] - predits[i], axis=1)
-            pixels.append(candidats[np.argmin(ecarts), :2])
-    return np.array(pixels)
+            pixels[i] = candidats[np.argmin(
+                np.linalg.norm(candidats - predits[i], axis=1))]
+    return pixels
+
+
+def _ecarter_aberrants(obs, p):
+    """Oublie les pixels trop loin du modèle : reflet, autre tache colorée."""
+    poses = _poses(obs.angles, p[I_DECALAGES], obs.sens_roulis)
+    for pixels, pastille in ((obs.verts, p[I_VERTE]), (obs.roses, p[I_ROSE])):
+        vus = ~np.isnan(pixels[:, 0])
+        if not vus.any():
+            continue
+        ecarts = np.linalg.norm(_projeter(p, poses, pastille) - pixels, axis=1)
+        seuil = max(4.0, 4.0 * np.nanmedian(ecarts))
+        pixels[vus & ~(ecarts <= seuil)] = np.nan
+
+
+def _validation_croisee(obs, p, decalages: bool, blocs: int = 5):
+    """Erreur (mm) de chaque pixel prédit par un modèle ajusté sans sa pose.
+
+    On renvoie le pixel sur le plan de la hauteur vraie de la pastille, et on
+    compare au point que donne la cinématique : c'est l'erreur qui compte pour
+    saisir.
+    """
+    ordre = np.random.default_rng(0).permutation(len(obs))
+    erreurs = []
+    for b in range(blocs):
+        test = ordre[b::blocs]
+        q = _ajuster(obs.sous_ensemble(np.setdiff1d(ordre, test)), p, decalages)
+        modele = _modele(q)
+        essai = obs.sous_ensemble(test)
+        poses = _poses(essai.angles, q[I_DECALAGES], essai.sens_roulis)
+        for pixels, pastille in ((essai.verts, q[I_VERTE]),
+                                 (essai.roses, q[I_ROSE])):
+            vrais = _points_pastille(poses, pastille)
+            for (u, v), vrai in zip(pixels, vrais):
+                if np.isnan(u):
+                    continue
+                x, y = pixel_vers_point(u, v, vrai[2], modele)
+                erreurs.append(np.hypot(x - vrai[0], y - vrai[1]) * 1000)
+    return np.array(erreurs)
+
+
+def decalages_appliques() -> dict:
+    """Décalages de zéro déjà appliqués au bras, en degrés, par axe."""
+    from materiel.etalonnage import FICHIER_DECALAGES
+
+    try:
+        donnees = json.loads(FICHIER_DECALAGES.read_text(encoding="utf-8"))
+        return {int(sid): float(d) for sid, d in donnees["degres"].items()}
+    except (FileNotFoundError, KeyError, ValueError):
+        return {}
 
 
 def cmd_ajuster(args):
-    """Ajuste le modèle de caméra et mesure son erreur par validation croisée."""
-    from cinematique.ik import bras as chaine
-    from cinematique.ik import vecteur_complet
+    """Ajuste caméra, pastilles et zéros du bras ; validation croisée."""
+    from materiel.etalonnage import FICHIER_DECALAGES, degres_vers_angles
 
     dossier = Path(args.dossier)
     releve = json.loads((dossier / FICHIER_RELEVE).read_text(encoding="utf-8"))
-    releves = [r for r in releve["points"] if r["candidats"]]
+    releves = [r for r in releve["points"] if r["candidats"] or r.get("roses")]
     if len(releves) < 12:
-        print(f"{len(releves)} poses où la pastille est vue : trop peu pour "
-              f"{N_PARAMS} inconnues. Il en faut au moins une douzaine.")
+        print(f"{len(releves)} poses où une pastille est vue : trop peu. "
+              "Il en faut au moins une douzaine.")
         return 1
 
-    poses = np.array([chaine.forward_kinematics(vecteur_complet(r["angles"]))
-                      for r in releves])
+    # Les degrés bruts, convertis avec les zéros ACTUELS : les décalages
+    # trouvés s'ajoutent donc à ceux déjà appliqués. Les anciens relevés
+    # n'ont que les angles.
+    angles = [degres_vers_angles({int(k): v for k, v in r["degres"].items()})
+              if "degres" in r else r["angles"] for r in releves]
+    verts = [r["candidats"] for r in releves]
+    roses = [r.get("roses", []) for r in releves]
     taille = (1280, 720)
 
-    # Deux passes : choix des candidats, ajustement, puis re-choix guidé par
-    # le modèle et écart des aberrants (reflet, autre tache verte).
-    pixels = _choisir_candidats(releves)
-    p = _depart(poses, pixels, taille)
-    if p is None:
-        print("Aucun point de départ trouvé : la pastille est-elle bien vue ?")
+    fond_vert, fond_rose = _fond(verts), _fond(roses)
+    if len(fond_vert) or len(fond_rose):
+        print(f"Taches immobiles écartées (décor) : {len(fond_vert)} vertes, "
+              f"{len(fond_rose)} roses.")
+    resultats = {}
+    for sens in (1.0, -1.0):
+        obs = Observations(angles, _choisir(verts, fond=fond_vert),
+                           _choisir(roses, fond=fond_rose), sens)
+        p = _depart(obs, taille)
+        if p is None:
+            print("Aucun point de départ trouvé : la pastille est-elle vue ?")
+            return 1
+        # Re-choix des candidats guidé par le modèle, puis écart des aberrants.
+        poses = _poses(obs.angles, p[I_DECALAGES], sens)
+        obs.verts = _choisir(verts, _projeter(p, poses), fond_vert)
+        obs.roses = _choisir(roses, _projeter(p, poses, p[I_ROSE]), fond_rose)
+        p = _ajuster(obs, p, decalages=False)
+        _ecarter_aberrants(obs, p)
+        sans = _ajuster(obs, p, decalages=False)
+        avec = _ajuster(obs, sans, decalages=True)
+        resultats[sens] = {
+            "obs": obs, "sans": sans, "avec": avec,
+            "cv_sans": _validation_croisee(obs, sans, False),
+            "cv_avec": _validation_croisee(obs, avec, True)}
+
+    print(f"{len(releves)} poses ; pastilles retenues : verte "
+          f"{int((~np.isnan(resultats[1.0]['obs'].verts[:, 0])).sum())}, rose "
+          f"{int((~np.isnan(resultats[1.0]['obs'].roses[:, 0])).sum())}.\n")
+    print("Validation croisée (5 blocs), erreur sur la table :")
+    for sens, r in resultats.items():
+        for cle, nom in (("cv_sans", "zéros tels quels"),
+                         ("cv_avec", "zéros appris   ")):
+            e = r[cle]
+            print(f"  roulis {'direct ' if sens > 0 else 'inversé'}, {nom} : "
+                  f"médiane {np.median(e):5.1f} mm, 90 % sous "
+                  f"{np.percentile(e, 90):5.1f} mm")
+
+    r = resultats[1.0]
+    if np.median(resultats[-1.0]["cv_avec"]) < 0.8 * np.median(r["cv_avec"]):
+        print("\nATTENTION : le roulis INVERSÉ explique nettement mieux les "
+              "données. SENS[5] dans materiel/etalonnage.py est probablement "
+              "faux ; rien n'est appliqué tant qu'il n'est pas corrigé.")
         return 1
-    pixels = _choisir_candidats(releves, _projeter(p, poses))
-    p = _ajuster(poses, pixels, p)
 
-    ecarts = np.linalg.norm(_projeter(p, poses) - pixels, axis=1)
-    seuil = max(4.0, 4.0 * np.median(ecarts))
-    garde = ecarts <= seuil
-    poses, pixels = poses[garde], pixels[garde]
-    fichiers = [r["fichier"] for r, g in zip(releves, garde) if g]
-    p = _ajuster(poses, pixels, p)
-    print(f"{len(releves)} poses, {int(garde.sum())} retenues "
-          f"(écartées au-delà de {seuil:.1f} px).\n")
+    # Les zéros appris ne sont retenus que s'ils améliorent nettement la
+    # prédiction de poses jamais vues : sinon, ils ne font qu'épouser le bruit.
+    apprendre = np.median(r["cv_avec"]) < 0.9 * np.median(r["cv_sans"])
+    if apprendre and decalages_appliques() \
+            and any("degres" not in releve for releve in releves):
+        # Un ancien relevé n'a que des angles, calculés avec les zéros d'alors :
+        # ses décalages ne s'ajoutent pas à ceux appliqués depuis.
+        print("\nRelevé sans degrés bruts alors que des zéros sont déjà "
+              "appliqués : zéros appris non retenus. Refaites `capturer`.")
+        apprendre = False
+    p, erreurs = (r["avec"], r["cv_avec"]) if apprendre \
+        else (r["sans"], r["cv_sans"])
+    decalages_deg = np.degrees(p[I_DECALAGES]) if apprendre else np.zeros(4)
+    if np.median(erreurs) > 20.0:
+        # Garde-fou : un ajustement divergé a déjà écrasé un modèle valable.
+        print(f"\nErreur médiane de {np.median(erreurs):.0f} mm : ajustement "
+              "manqué, rien n'est enregistré.")
+        return 1
 
-    # Validation croisée en k blocs : chaque point est prédit par un modèle
-    # qui ne l'a pas vu. L'erreur métrique est celle qui compte pour saisir :
-    # on renvoie le pixel sur le plan de la hauteur vraie de la pastille, et
-    # on compare au point que donne la cinématique directe.
-    blocs = 5
-    ordre = np.random.default_rng(0).permutation(len(pixels))
-    erreurs_px, erreurs_mm = np.zeros(len(pixels)), np.zeros(len(pixels))
-    for b in range(blocs):
-        test = ordre[b::blocs]
-        appris = np.setdiff1d(ordre, test)
-        q = _ajuster(poses[appris], pixels[appris], p)
-        modele = _modele(q)
-        vrais = _points_pastille(poses[test], _deplier(q)[4])
-        erreurs_px[test] = np.linalg.norm(
-            _projeter(q, poses[test]) - pixels[test], axis=1)
-        for j, (u, v), vrai in zip(test, pixels[test], vrais):
-            x, y = pixel_vers_point(u, v, vrai[2], modele)
-            erreurs_mm[j] = np.hypot(x - vrai[0], y - vrai[1]) * 1000
+    K = _deplier(p)[0]
+    print(f"\nFocale {K[0, 0]:.0f} px, centre ({K[0, 2]:.0f}, {K[1, 2]:.0f})")
+    for nom, i in (("verte (mors fixe)", I_VERTE), ("rose (mors mobile)", I_ROSE)):
+        c = p[i] * 1000
+        print(f"Pastille {nom:<19}: ({c[0]:+.1f}, {c[1]:+.1f}, {c[2]:+.1f}) mm")
+    if apprendre:
+        print("Zéros appris : " + ", ".join(
+            f"axe {sid} {d:+.2f}°" for sid, d in zip((2, 3, 4, 5), decalages_deg)))
+    else:
+        print("Zéros appris non retenus : ils n'améliorent pas la validation "
+              "croisée de 10 %.")
 
-    K, dist, rvec, tvec, pastille = _deplier(p)
-    print(f"Focale {K[0, 0]:.0f} px, centre ({K[0, 2]:.0f}, {K[1, 2]:.0f}), "
-          f"distorsion k1 {dist[0]:+.3f} k2 {dist[1]:+.3f}")
-    print(f"Pastille dans le repère de la pince : "
-          f"({pastille[0] * 1000:+.1f}, {pastille[1] * 1000:+.1f}, "
-          f"{pastille[2] * 1000:+.1f}) mm")
-    print(f"\nValidation croisée ({blocs} blocs) :")
-    print(f"  reprojection   médiane {np.median(erreurs_px):.1f} px, "
-          f"90 % sous {np.percentile(erreurs_px, 90):.1f} px")
-    print(f"  sur la table   médiane {np.median(erreurs_mm):.1f} mm, "
-          f"90 % sous {np.percentile(erreurs_mm, 90):.1f} mm, "
-          f"max {erreurs_mm.max():.1f} mm")
-
-    pires = np.argsort(erreurs_mm)[::-1][:5]
-    print("\nLes cinq pires points :")
-    for j in pires:
-        print(f"  {fichiers[j]}  {erreurs_mm[j]:.1f} mm  "
-              f"({erreurs_px[j]:.1f} px)")
+    # Le modèle de caméra a été ajusté avec ces décalages dans la cinématique :
+    # il ne vaut qu'avec eux appliqués au bras. Les deux fichiers vont ensemble.
+    cumules = decalages_appliques()
+    for sid, d in zip((2, 3, 4, 5), decalages_deg):
+        cumules[sid] = round(cumules.get(sid, 0.0) + float(d), 3)
+    FICHIER_DECALAGES.write_text(json.dumps(
+        {"date": time.strftime("%Y-%m-%d %H:%M:%S"),
+         "note": "décalages de zéro appris par vision.etalonnage_3d, à "
+                 "ajouter aux zéros de materiel/etalonnage.py ; vont avec "
+                 f"{dossier / FICHIER_MODELE}",
+         "degres": {str(sid): d for sid, d in sorted(cumules.items())}},
+        indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
     sortie = _modele(p)
     sortie.update({
         "date": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "n_points": int(len(pixels)),
+        "n_points": int(len(releves)),
         "erreur_croisee_mm": {
-            "mediane": round(float(np.median(erreurs_mm)), 2),
-            "p90": round(float(np.percentile(erreurs_mm, 90)), 2),
-            "max": round(float(erreurs_mm.max()), 2)},
-        "pastille_m": [round(float(c), 5) for c in pastille]})
+            "mediane": round(float(np.median(erreurs)), 2),
+            "p90": round(float(np.percentile(erreurs, 90)), 2),
+            "max": round(float(erreurs.max()), 2)},
+        "pastille_m": [round(float(c), 5) for c in p[I_VERTE]],
+        "rose_m": [round(float(c), 5) for c in p[I_ROSE]],
+        "decalages_deg": cumules})
     for cle in ("K", "dist", "rvec", "tvec"):
         sortie[cle] = np.asarray(sortie[cle]).tolist()
     (dossier / FICHIER_MODELE).write_text(
         json.dumps(sortie, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8")
-    print(f"\nModèle enregistré dans {dossier / FICHIER_MODELE}")
+    print(f"\nModèle enregistré dans {dossier / FICHIER_MODELE}, zéros dans "
+          f"{FICHIER_DECALAGES.name}")
     return 0
 
 
@@ -536,6 +806,8 @@ def construire_parseur():
                    metavar=("DEBUT", "FIN", "N"))
     p.add_argument("--z", type=float, nargs="+", default=Z_DEFAUT,
                    help="hauteurs des étages, en m")
+    p.add_argument("--sans-saisie", action="store_true",
+                   help="sans les poses de saisie (roulis d'un quart de tour)")
     p.set_defaults(fonction=cmd_capturer)
 
     p = sous.add_parser("ajuster",

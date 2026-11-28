@@ -34,6 +34,10 @@ PLAGES = {
     "bleu":  [((90, 120, 60), (130, 255, 255))],
     "jaune": [((20, 110, 90), (35, 255, 255))],
     "rose":  [((140, 80, 90), (170, 255, 255))],
+    # La pastille verte de la pince, vue y compris dans l'ombre du bras :
+    # « vert » la perdait sous la pince refermée (essai du 27 novembre 2026),
+    # d'où une saturation et une luminosité minimales abaissées.
+    "pastille": [((35, 60, 30), (90, 255, 255))],
 }
 
 SURFACE_MIN = 400        # pixels ; en deçà, c'est du bruit

@@ -46,7 +46,9 @@ seule ne peut pas trancher. Trois sources l'ont fait, le 2 août 2026 :
    `SENS_LATERAUX_VERIFIES` plus bas).
 """
 
+import json
 import math
+from pathlib import Path
 
 # --- Identification des axes ---
 NOMS_ARM101 = {1: "shoulder_pan", 2: "shoulder_lift", 3: "elbow_flex",
@@ -171,6 +173,19 @@ SENS_LATERAUX_VERIFIES = True
 # Position servo, en degrés, à laquelle l'angle URDF vaut zéro.
 ZERO_DEG = {sid: MILIEU_MESURE_DEG[sid] - SENS[sid] * MILIEU_URDF_DEG[sid]
             for sid in TOUS_LES_AXES}
+
+# Ces zéros supposent l'URDF symétrique autour du milieu de chaque course :
+# une hypothèse, pas une mesure. `vision.etalonnage_3d ajuster` mesure l'écart
+# réel (en voyant les pastilles de la pince) et l'écrit dans ce fichier, que
+# l'on ajoute ici. Il va avec le modèle de caméra ajusté en même temps : l'un
+# ne vaut pas sans l'autre.
+FICHIER_DECALAGES = Path(__file__).parent.parent / "decalages_articulaires.json"
+try:
+    for _sid, _decalage in json.loads(FICHIER_DECALAGES.read_text(
+            encoding="utf-8"))["degres"].items():
+        ZERO_DEG[int(_sid)] -= SENS[int(_sid)] * float(_decalage)
+except FileNotFoundError:
+    pass
 
 
 def servo_vers_urdf(sid: int, degres: float) -> float:

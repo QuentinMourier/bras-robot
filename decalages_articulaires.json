@@ -1,0 +1,10 @@
+{
+  "date": "2026-11-28 00:43:05",
+  "note": "décalages de zéro appris par vision.etalonnage_3d, à ajouter aux zéros de materiel/etalonnage.py ; vont avec etalonnage_3d/camera.json",
+  "degres": {
+    "2": -2.411,
+    "3": -5.838,
+    "4": 0.476,
+    "5": -2.395
+  }
+}
