@@ -71,6 +71,11 @@ DELAI_PALIER = 6.0           # s avant de déclarer un palier en échec
 MARGE_PRISE_DEG = 5.0  # écart mini à la fermeture à vide pour parler de prise
 CHARGE_PRISE = 80      # ‰ : effort de maintien au-delà duquel la pince serre
 DELAI_RELACHEMENT = 1.0  # s laissées à la charge pour retomber avant d'ouvrir
+# Une fois calée sur l'objet, la pince ne vise plus que quelques degrés au-delà
+# de là où elle s'est arrêtée : elle serre encore, mais ne force plus de tout
+# son couple. Le 30 novembre 2026, le stick tenu quelques minutes à pleine
+# force avait porté son servo à 66 °C (les autres : 32 °C).
+SERRAGE_MAINTIEN_DEG = 2.5
 
 
 class BrasServos(Bras):
@@ -326,7 +331,8 @@ class BrasServos(Bras):
     # ------------------------------------------------------------------
     # Pince
     # ------------------------------------------------------------------
-    def ouvrir_pince(self, de: float = None, vitesse: int = None) -> None:
+    def ouvrir_pince(self, de: float = None, vitesse: int = None,
+                     jusqu_a: float = None) -> None:
         """Ouvre la pince, en cédant si un obstacle gêne l'ouverture.
 
         Après une prise, la charge lue est celle du serrage lui-même, bien
@@ -339,6 +345,9 @@ class BrasServos(Bras):
         `de` (degrés) n'ouvre que d'autant depuis la position actuelle : pour
         lâcher un objet sans que le mors mobile, en pivotant de 110°, ne
         l'emporte avec lui.
+
+        `jusqu_a` (degrés servo) : ouverture partielle absolue, pour passer
+        entre des pièces d'échecs voisines sans les accrocher.
         """
         vitesse = self.vitesse if vitesse is None else vitesse
         depart = self.bus.tenir(AXE_PINCE, vitesse=vitesse, accel=self.accel)
@@ -348,6 +357,8 @@ class BrasServos(Bras):
             time.sleep(0.05)
         but = PINCE_OUVERTE if de is None \
             else min(PINCE_OUVERTE, pas_en_degres(depart) + de)
+        if jusqu_a is not None:
+            but = min(PINCE_OUVERTE, jusqu_a)
         atteint, pic, obstacle = self.bus.aller_a_surveille(
             AXE_PINCE, degres_en_pas(but), vitesse=vitesse,
             accel=self.accel, charge_max=self.charge_max)
@@ -355,17 +366,27 @@ class BrasServos(Bras):
         self._dire(f"pince {etat} à {pas_en_degres(atteint):+.1f}° "
                    f"(charge max {pic} ‰)")
 
-    def fermer_pince(self) -> None:
+    def fermer_pince(self, serrage: float = SERRAGE_MAINTIEN_DEG) -> None:
         """Ferme la pince et laisse le servo caler sur ce qu'il rencontre.
 
         Volontairement sans surveillance de charge, contrairement à
         l'ouverture : c'est le calage du servo sur l'objet qui fait la prise.
         Relâcher l'effort dès que la charge monte, ce serait lâcher l'objet.
+
+        `serrage` (degrés) : consigne laissée au-delà du point de calage. Les
+        2,5° par défaut ménagent la pince sur un objet tenu longtemps ; une
+        pièce d'échecs en bois, dure, glisse avec si peu (pion tombé au
+        transport le 1er décembre 2026) : apps.echecs serre davantage.
         """
         self.bus.tenir(AXE_PINCE, vitesse=self.vitesse, accel=self.accel)
         self.bus.aller_a(AXE_PINCE, degres_en_pas(PINCE_FERMEE),
                          vitesse=self.vitesse, accel=self.accel)
         atteint = pas_en_degres(self.bus.attendre_arret(AXE_PINCE))
+        if atteint > PINCE_FERMEE + MARGE_PRISE_DEG:
+            self.bus.aller_a(AXE_PINCE,
+                             degres_en_pas(atteint - serrage),
+                             vitesse=self.vitesse, accel=self.accel)
+            time.sleep(0.3)
         charge = abs(self.charge(AXE_PINCE))
         self._dire(f"pince fermée à {atteint:+.1f}°, charge {charge} ‰"
                    + (" — objet tenu" if self.pince_tient() else " — à vide"))

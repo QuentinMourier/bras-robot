@@ -241,6 +241,27 @@ venv/bin/python -m apps.tournee                 # prise-dépose en boucle
 venv/bin/python -m vision.objets "glue stick"   # ce que voit YOLOE, hauteur comprise
 ```
 
+### Jouer aux échecs contre le bras
+
+Le bras a les blancs (rangées 1 et 2, loin de sa base : il les atteint
+toutes) ; tu joues les noirs, de ton côté. Damier scotché, une fois pour
+toutes :
+
+```bash
+sudo apt install stockfish
+venv/bin/python -m apps.echecs --caler          # damier VIDE : calage de la grille
+venv/bin/python -m apps.partie --calibrer       # jeu complet en position de départ
+venv/bin/python -m apps.partie                  # jouer
+```
+
+Pendant la partie, le bras attend pince dressée, hors du champ. Joue ton coup :
+la caméra voit ta main passer, attend qu'elle soit repartie, compare les cases
+avant/après et en déduit le coup légal joué. En cas de doute, il te demande de
+le taper (`e7e5`) ; tu peux aussi le taper d'emblée. `q` arrête. Les pièces
+qu'il prend vont au cimetière, hors du damier (six places : il te demande de le
+vider quand il est plein). Une étape qu'il ne sait pas faire (case collée à sa
+base, promotion), il te demande de la faire à la main.
+
 `comprendre_simulation.py` est une leçon exécutable en cinq étapes : l'état, la
 cinématique directe, la boucle de simulation, le problème inverse, et ce que la
 simulation ne sait pas faire.

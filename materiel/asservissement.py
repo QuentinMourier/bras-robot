@@ -363,6 +363,20 @@ class Asservissement:
         except Exception:
             pass                              # sur un bus mort, rien à faire
 
+    def _relacher(self) -> None:
+        """Consigne = position réelle, sur un arrêt de la boucle elle-même.
+
+        Sans cela, chaque servo garde la dernière consigne émise : bloqué par
+        un obstacle (c'est justement ce que détecte la surveillance de
+        charge), il continuerait d'y pousser de tout son couple.
+        """
+        try:
+            reelles = self.sortie.positions()
+            self.profil.figer(reelles)
+            self.sortie.ecrire(reelles)
+        except Exception:
+            pass                              # sur un bus mort, rien à faire
+
     def __enter__(self):
         self.demarrer()
         return self
@@ -383,10 +397,12 @@ class Asservissement:
                 self._tourne = False
                 if self.bavard:
                     print(f"[asservissement] arrêt : {arret}")
+                self._relacher()
                 break
             except Exception as erreur:            # bus coupé, etc.
                 self.motif_arret = f"erreur : {erreur}"
                 self._tourne = False
+                self._relacher()
                 break
 
             tour_de_charge = (tour_de_charge + 1) % len(AXES_BRAS)

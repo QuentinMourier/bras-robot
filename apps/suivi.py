@@ -47,12 +47,14 @@ import tty
 
 import numpy as np
 
-from cinematique.ik import (angles_pour_oriente, angles_utiles,
+from cinematique.ik import (ANGLE_APPROCHE_PAR_DESSUS_DEG,
+                            angles_pour_oriente, angles_utiles,
                             direction_approche_par_dessus, position_de,
                             vecteur_complet)
 from cinematique.orientation import roulis_pour_aligner
 from cinematique.securite import dans_zone, ik_est_valide, posture_sure
-from materiel.etalonnage import angles_vers_degres, limiter
+from materiel.etalonnage import (AXE_PINCE, PINCE_FERMEE,
+                                 angles_vers_degres, limiter)
 from materiel.asservissement import (Asservissement, SortieServos,
                                      SortieSimulee)
 from materiel.etalonnage import (AXES_BRAS, ZERO_DEG, degres_vers_angles,
@@ -69,7 +71,13 @@ RECUL_SUIVI_M = 0.015        # la pince se tient en retrait de la cible
 SAUT_ABERRANT_M = 0.12       # au-delà, on tient la détection pour fausse
 ECART_ORIENTATION_MAX = np.radians(35.0)
 RECUL_SAISIE_M = 0.05        # pré-saisie : en retrait le long de l'axe d'approche
-RECULS_SAISIE_M = (RECUL_SAISIE_M, 0.04, 0.03)   # moins, si le poignet y bute
+# Moins, si le poignet y bute. Tout près de la base (D8, 2 décembre 2026), le
+# poignet est en butée dès 1 cm au-dessus de la saisie : d'où 2 et 1 cm.
+RECULS_SAISIE_M = (RECUL_SAISIE_M, 0.04, 0.03, 0.02, 0.01)
+# Dégagement près de la base, voir `_chemin_de_degagement`.
+LEVEES_BASSES_M = (0.015, 0.01)
+PAS_DEGAGEMENT_M = 0.01
+DEGAGEMENT_MAX_M = 0.12
 
 # Où mettre l'objet entre les mors. Le mors mobile ne s'écarte pas en
 # parallèle : il pivote de 110° — pince ouverte, l'étalonnage du 28 novembre
@@ -116,10 +124,29 @@ ACCEL_POSE_DEG_S2 = 30.0
 AXES_SENTIS = (2, 3)           # épaule et coude
 SEUIL_CONTACT = 35             # pour mille, sur la somme moyennée (voir plus haut)
 ARMEMENT_CONTACT_M = 0.012
+# Hauteur inconnue (dépose sur un plateau, une boîte…) : détection armée dès le
+# début, mais la référence n'est prise qu'une fois la mise en mouvement passée.
+DELAI_REFERENCE_S = 0.6
+# … et un écart passager ne suffit pas : le 30 novembre 2026, un pion (léger,
+# donc presque rien à sentir) a été lâché 2,7 cm au-dessus du plateau. Il faut
+# l'écart sur autant de relevés d'affilée (~15 ms chacun).
+CONFIRMATIONS_CONTACT = 6
 DEPASSEMENT_CONTACT_M = 0.010
 OUVERTURE_LACHER_DEG = 25.0
 VITESSE_PINCE_LACHER = 150
-Z_MINI_MORS_M = 0.025        # plancher pour le bout des mors, comme l'asservissement
+# Plancher du bout des mors : la table elle-même. Il était à 2,5 cm tant que
+# le bras manquait de précision ; depuis la correction à la vue (28 novembre
+# 2026), il empêchait seulement de prendre les objets plats. Plus bas, et
+# seulement au contact, jamais plus de DEPASSEMENT_CONTACT_M sous la table.
+Z_MINI_MORS_M = 0.0
+# Saisie au contact, pour un objet plat (un stylo couché) : la pince descend
+# lentement jusqu'à sentir la table, au lieu de viser une hauteur qu'une erreur
+# de quelques millimètres ferait heurter. Plat = saisi au plancher de
+# `vision.objets.Objet.hauteur_saisie`, ou mors qui passeraient sous la table.
+# Pas sur le seul critère « mors près de la table » : le 30 novembre 2026, un
+# pion visé par la tête (2,8 cm) a été pris au ras du plateau, et renversé.
+HAUTEUR_OBJET_PLAT_M = 0.022
+MARGE_TABLE_M = 0.003          # au contact, la pince part de juste au-dessus
 
 # Correction visuelle à la pré-saisie. Quatrième essai du 28 novembre 2026 : à
 # la pré-saisie, la pastille était vue à 2 cm de l'endroit que la cinématique
@@ -142,6 +169,30 @@ RAYON_RECHERCHE_PX = 80            # autour de l'endroit où la pastille est att
 # `vision.etalonnage_3d.pixel_vers_point`), et comme hauteur de la pince.
 # À donner par --hauteur selon l'objet : c'est elle qui supprime la parallaxe.
 HAUTEUR_DEFAUT_M = 0.05
+
+# Saisie d'une pièce par sa tête, le sommet étant donné par la vision (voir
+# apps.echecs). Le 1er décembre 2026, visé « à 2,8 cm », un pion a été serré à
+# sa base : le bout des mors descend 1,4 cm sous la hauteur visée. On place
+# donc directement le bout des mors sous le sommet vu : au plus
+# BOUT_SOUS_SOMMET_M dessous, et jamais sous les deux tiers de la hauteur.
+# Avec 1,5 cm fixes, un pion de 3 cm était encore pris à mi-hauteur.
+BOUT_SOUS_SOMMET_M = 0.006   # 1 cm restait un poil bas (1er décembre 2026)
+PART_TETE = 1 / 3
+# Le bout des mors réel (codeurs) ne doit pas être plus bas que voulu de plus
+# de ÉCART_HAUTEUR_MAX_M au moment de serrer.
+ECART_HAUTEUR_MAX_M = 0.003
+# Dépose d'une pièce dont on connaît la hauteur : descendre là où son pied
+# touche, et pas plus de DEPASSEMENT_PIECE_M dessous. Le 1er décembre 2026,
+# le contact non senti, le bras a poussé 1 cm sous le plateau, en biais : le
+# damier a glissé.
+DEPASSEMENT_PIECE_M = 0.003
+# Avant de serrer, le bout du mors fixe (pastille verte) doit être vu à moins
+# de TOLERANCE_SERRAGE_M de sa place ; on corrige au plus de
+# CORRECTION_SERRAGE_MAX_M, mors autour de la tête : au-delà, on remonte.
+TOLERANCE_SERRAGE_M = 0.005   # 3 mm : inatteignable bras tendu à 50° (E5, 2 déc.)
+CORRECTION_SERRAGE_MAX_M = 0.012
+ESSAIS_SERRAGE = 4
+PRECISION_PLAN_M = 0.008
 
 # Roulis fixe pendant le suivi : un quart de tour (90°, en degrés servo donc
 # en rotation physique directe) depuis le zéro mesuré, une fois pour toutes.
@@ -276,6 +327,15 @@ class Application:
         self.modele = charger_modele()
         self.hauteur = args.hauteur
         self.simu = args.simu
+        self.vitesse_transport = VITESSE_LIBRE_DEG_S   # objet tenu, deg/s
+        # Réglables par une application (apps.echecs) :
+        #   angles_approche : inclinaisons essayées, de la plus plongeante à la
+        #     plus couchée, pour gagner en portée ;
+        #   hauteurs_levee : levées essayées, de la plus haute à la plus basse ;
+        #   zone : f(x, y) -> bool, la zone permise (défaut : la zone étalonnée).
+        self.angles_approche = (ANGLE_APPROCHE_PAR_DESSUS_DEG,)
+        self.hauteurs_levee = HAUTEURS_LEVEE_M
+        self.zone = dans_zone
 
         from vision.camera import Camera
         self.camera = Camera()
@@ -379,8 +439,13 @@ class Application:
         visee = np.array(cible, dtype=float)
         depart = vecteur_complet(angles_depart)
         for _ in range(3):
-            solution = angles_pour_oriente(*visee, direction,
-                                           angles_initiaux=depart, essais=1)
+            try:
+                solution = angles_pour_oriente(*visee, direction,
+                                               angles_initiaux=depart, essais=1)
+            except ValueError:
+                # ikpy, hors de portée, part parfois d'un point non fini :
+                # c'est un refus, pas une panne.
+                return np.asarray(angles_depart, dtype=float)[:5], float("inf")
             erreur = np.asarray(cible) - position_de(solution)
             visee = visee + erreur
             depart = solution
@@ -412,6 +477,7 @@ class Application:
         prevues = self._pastilles(angles)
         self._attendre_immobile()
         image = self.vision.image_apres(time.monotonic())
+        self.image_mesure = image
         if image is None:
             return {}
         vues = {}
@@ -450,13 +516,48 @@ class Application:
         return angles
 
     def _planifier(self, objet, direction_objet=None, nom: str = "saisie"):
+        """Le premier plan possible parmi `self.angles_approche`, ou None.
+
+        Un plan dont l'IK est déjà imprécise de plus de PRECISION_PLAN_M ne
+        laisse aucune marge à la correction visuelle (B5, 1er décembre 2026 :
+        5 mm de correction, 18 mm d'erreur) : on lui préfère l'angle suivant,
+        et on ne le garde qu'à défaut.
+        """
+        secours = None
+        for i, angle in enumerate(self.angles_approche):
+            dernier = i == len(self.angles_approche) - 1
+            plan = self._planifier_incline(objet, direction_objet, nom, angle,
+                                           bavard=dernier and secours is None)
+            if plan is None:
+                continue
+            plan["angle"] = angle
+            if plan["erreur"] > PRECISION_PLAN_M and len(self.angles_approche) > 1:
+                secours = secours or plan
+                continue
+            secours = plan
+            break
+        if secours is not None and secours["angle"] != ANGLE_APPROCHE_PAR_DESSUS_DEG:
+            print(f"  {nom} : approche inclinée à {secours['angle']:.0f}°")
+        return secours
+
+    def _planifier_incline(self, objet, direction_objet=None,
+                           nom: str = "saisie",
+                           angle: float = None, bavard: bool = True):
         """Postures de pré-saisie et de saisie pour `objet` (x, y, z), ou None.
 
         Sert aussi à la dépose : déposer, c'est revenir là où l'objet aurait
         été pris s'il s'était trouvé à cet endroit.
         """
         objet = np.asarray(objet, dtype=float)
-        direction_approche = direction_approche_par_dessus(objet[0], objet[1])
+        direction_approche = direction_approche_par_dessus(
+            objet[0], objet[1],
+            ANGLE_APPROCHE_PAR_DESSUS_DEG if angle is None else angle)
+        if not bavard:
+            # Essais d'angles : seuls les refus du dernier sont dits.
+            import contextlib, io
+            with contextlib.redirect_stdout(io.StringIO()):
+                return self._planifier_incline(objet, direction_objet, nom,
+                                               angle, bavard=True)
         angles_cible, _ = self._solution_orientee(
             objet, direction_approche, self._depart_saisie(*objet[:2]))
 
@@ -517,7 +618,8 @@ class Application:
                   f"— {nom} abandonnée (--hauteur trop basse ?)")
             return None
         return {"direction": direction_approche, "cible": cible, "pre": pre,
-                "angles_pre": angles_pre, "angles_cible": angles_cible}
+                "angles_pre": angles_pre, "angles_cible": angles_cible,
+                "erreur": erreur_m}
 
     def _aller(self, angles, vitesse: float = VITESSE_LIBRE_DEG_S,
                tolerance_deg: float = 1.5) -> bool:
@@ -553,7 +655,8 @@ class Application:
             calmes = calmes + 1 if bouge < 0.1 else 0
             avant = maintenant
 
-    def _corriger_par_la_vue(self, plan, nom: str = "saisie") -> bool:
+    def _corriger_par_la_vue(self, plan, nom: str = "saisie",
+                             tolerer_invisible: bool = False) -> bool:
         """Correction visuelle à la pré-saisie ; met `plan` à jour. False : abandon.
 
         Voir TOLERANCE_VISUELLE_M. L'écart se mesure toujours aux positions
@@ -570,13 +673,20 @@ class Application:
         for _ in range(ITERATIONS_VISUELLES):
             vues = self._mesurer_pastilles(plan["angles_pre"])
             n = "verte" if "verte" in vues else "rose" if vues else None
+            if tolerer_invisible and n == "rose":
+                n = None             # la rose seule trompe sous un objet tenu
             if n is None:
+                if tolerer_invisible:
+                    print(f"  pastilles cachées : {nom} sans plus de correction")
+                    return True
                 print(f"  pastilles de la pince non vues — {nom} abandonnée")
                 return False
             ecart = vues[n] - voulues[n]
             print(f"  mors vu à {np.linalg.norm(ecart) * 1000:.0f} mm de "
                   f"l'endroit prévu (pastille {n})")
             if np.linalg.norm(ecart) <= TOLERANCE_VISUELLE_M:
+                plan["cible"] = np.asarray(plan["cible"]) + correction
+                plan["pre"] = np.asarray(plan["pre"]) + correction
                 return True
             correction[:2] -= ecart
             if np.linalg.norm(correction) > CORRECTION_VISUELLE_MAX_M:
@@ -587,20 +697,27 @@ class Application:
             angles_cible, erreur_m = self._solution_orientee(
                 plan["cible"] + correction, plan["direction"],
                 plan["angles_cible"])
-            if erreur_m > 0.015 \
-                    or self._posture_refusee(f"pré-{nom}", angles_pre) \
+            if erreur_m > 0.015:
+                print(f"  posture corrigée imprécise ({erreur_m * 1000:.0f} mm)"
+                      f" — {nom} abandonnée")
+                return False
+            if self._posture_refusee(f"pré-{nom}", angles_pre) \
                     or self._posture_refusee(nom, angles_cible):
                 return False
             plan["angles_pre"], plan["angles_cible"] = angles_pre, angles_cible
             self._aller(angles_pre)
         vues = self._mesurer_pastilles(plan["angles_pre"])
+        if tolerer_invisible and "verte" not in vues:
+            return True
         if "verte" not in vues or np.linalg.norm(
                 vues["verte"] - voulues["verte"]) > 2 * TOLERANCE_VISUELLE_M:
             print(f"  la correction visuelle ne converge pas — {nom} abandonnée")
             return False
         return True
 
-    def attraper(self, position=None, direction=None) -> bool:
+    def attraper(self, position=None, direction=None, sommet=None,
+                 ouverture=None, piece_en_place=None,
+                 serrage=None) -> bool:
         """Oriente poignet et mors pour une approche par le dessus, ouvre, saisit.
 
         Saisir par le dessus (poignet plongeant) plutôt que de côté évite de
@@ -611,6 +728,13 @@ class Application:
 
         Sans `position`, prend la dernière cible vue. Rend vrai si la pince
         tient l'objet ; le plan de la saisie reste dans `self.derniere_saisie`.
+
+        `sommet` (m) : hauteur du dessus de l'objet, vue par la caméra. Le bout
+        des mors est alors placé BOUT_SOUS_SOMMET_M dessous (la tête d'une
+        pièce d'échecs), et la pince ne se ferme qu'une fois le mors vu à sa
+        place (voir `_placement_juste`), `piece_en_place(image)` ne disant
+        pas que la pièce a bougé. `ouverture` (degrés depuis PINCE_FERMEE) :
+        n'ouvrir que d'autant.
         """
         if position is None:
             position, direction = self.vision.derniere()
@@ -618,8 +742,14 @@ class Application:
             print("  aucune cible fraîche — rien à attraper")
             return False
         self.suit = False
+        self.serree = False        # la pince s'est-elle refermée ?
         x, y = float(position[0]), float(position[1])
-        if not self.atteignable(x, y, self.hauteur):
+        if sommet is not None:
+            self.hauteur = sommet
+        # Pièce au sommet connu : la planification orientée, plus bas, est le
+        # vrai test ; l'IK générique de `atteignable` refusait F4 à 2,7 cm.
+        if not (self.zone(x, y) if sommet is not None
+                else self.atteignable(x, y, self.hauteur)):
             print(f"  cible ({x:+.3f}, {y:+.3f}) hors d'atteinte — saisie "
                   "abandonnée")
             return False
@@ -629,43 +759,276 @@ class Application:
         plan = self._planifier((x, y, self.hauteur), direction)
         if plan is None:
             return False
+        bas = min(p[2] for p in self._pastilles(plan["angles_cible"]).values())
+        au_contact = sommet is None and (self.hauteur <= HAUTEUR_OBJET_PLAT_M
+                                         or bas < Z_MINI_MORS_M)
+        if sommet is not None:
+            # Bout des mors sous le sommet ; la dépose rejouera cette hauteur.
+            self.hauteur = self.hauteur_pour_sommet(x, y, sommet, bas)
+            print(f"  sommet vu à {sommet * 100:.1f} cm : bout des mors à "
+                  f"{self.bout_voulu * 100:.1f} cm")
+            plan = self._planifier((x, y, self.hauteur), direction)
+            if plan is None:
+                return False
+        if au_contact:
+            # Objet plat : viser les mors juste au-dessus de la table, puis
+            # laisser la table arrêter la descente.
+            print("  objet plat : saisie au contact de la table")
+            plan = self._planifier(
+                (x, y, self.hauteur - bas + MARGE_TABLE_M), direction)
+            if plan is None:
+                return False
 
-        self.bras.ouvrir_pince()
+        if ouverture is None:
+            self.bras.ouvrir_pince()
+        else:
+            self.bras.ouvrir_pince(jusqu_a=PINCE_FERMEE + ouverture)
         self._aller(plan["angles_pre"])
         if not self._corriger_par_la_vue(plan):
             return False
-        self._aller(plan["angles_cible"], VITESSE_CONTACT_DEG_S)
+        if au_contact:
+            if not self._descendre_au_contact(plan, nom="saisie"):
+                return False
+        else:
+            self._aller(plan["angles_cible"], VITESSE_CONTACT_DEG_S)
+        if sommet is not None and not self._placement_juste(plan,
+                                                            piece_en_place):
+            self._aller(plan["angles_pre"], VITESSE_CONTACT_DEG_S)
+            return False
 
-        self.bras.fermer_pince()
+        if serrage is None:
+            self.bras.fermer_pince()
+        else:
+            self.bras.fermer_pince(serrage=serrage)
+        self.serree = True
+        print(f"  pince calée à "
+              f"{self.bras.degres_servo((AXE_PINCE,))[AXE_PINCE]:+.1f}°")
         tenu = self.bras.pince_tient()
         print(f"  pince refermée — objet tenu : {'oui' if tenu else 'non'}")
         self.derniere_saisie = plan
         return tenu
 
+    def hauteur_pour_sommet(self, x: float, y: float, sommet: float,
+                            bas: float = None):
+        """La hauteur à viser pour que le bout des mors serre la tête d'une
+        pièce dont le dessus est à `sommet` ; None si inaccessible en (x, y).
+        `bas` : le bout des mors quand on vise `sommet`, s'il est déjà connu."""
+        if bas is None:
+            plan = self._planifier((x, y, sommet), nom="essai")
+            if plan is None:
+                return None
+            bas = min(p[2] for p in
+                      self._pastilles(plan["angles_cible"]).values())
+        self.bout_voulu = sommet - min(BOUT_SOUS_SOMMET_M, sommet * PART_TETE)
+        return sommet + self.bout_voulu - bas
+
+    def _placement_juste(self, plan, piece_en_place=None) -> bool:
+        """Vrai si l'on peut serrer : mors vu à sa place, objet resté là.
+
+        Mors descendus autour de la tête, on regarde : le bout du mors fixe
+        doit être à TOLERANCE_SERRAGE_M de la place voulue, sinon on corrige
+        à petits pas. `piece_en_place(image)` rend False si la pièce a bougé
+        (poussée par un mors), None si on ne la voit plus. Sans pastille
+        visible, on ne serre pas : on ne sait pas où est la pince.
+        """
+        # Hauteur : la caméra seule ne la sépare pas d'un décalage à plat (une
+        # vue, un rayon) ; ce sont les codeurs qui disent où est le bout des
+        # mors, comparé à la tête.
+        bas_reel = min(p[2] for p in self._pastilles(
+            self.bras.lire_positions()).values())
+        print(f"  bout des mors à {bas_reel * 100:.1f} cm "
+              f"(voulu {self.bout_voulu * 100:.1f})")
+        if bas_reel < self.bout_voulu - ECART_HAUTEUR_MAX_M:
+            print("  mors trop bas, sous la tête — pas de serrage")
+            return False
+        voulue = self._pastilles(plan["angles_cible"])["verte"][:2]
+        cible = np.array(plan["cible"], dtype=float)
+        correction = np.zeros(3)
+        for _ in range(ESSAIS_SERRAGE):
+            vues = self._mesurer_pastilles(plan["angles_cible"])
+            if piece_en_place is not None and self.image_mesure is not None \
+                    and piece_en_place(self.image_mesure) is False:
+                print("  la pièce a bougé — pas de serrage")
+                return False
+            if "verte" not in vues:
+                print("  bout du mors caché : placement invérifiable — pas de "
+                      "serrage")
+                return False
+            ecart = vues["verte"] - voulue
+            print(f"  avant serrage : mors à {np.linalg.norm(ecart) * 1000:.0f}"
+                  " mm de sa place")
+            if np.linalg.norm(ecart) <= TOLERANCE_SERRAGE_M:
+                plan["cible"] = cible + correction
+                return True
+            correction[:2] -= ecart
+            if np.linalg.norm(correction) > CORRECTION_SERRAGE_MAX_M:
+                print("  mors trop loin de sa place — pas de serrage")
+                return False
+            angles, erreur_m = self._solution_orientee(
+                cible + correction, plan["direction"], plan["angles_cible"])
+            if erreur_m > 0.015 or self._posture_refusee("saisie", angles):
+                return False
+            plan["angles_cible"] = angles
+            self._aller(angles, VITESSE_CONTACT_DEG_S)
+        print("  le mors ne se place pas — pas de serrage")
+        return False
+
     def _au_dessus(self, plan):
         """Posture à la verticale de la saisie, aussi haut que le poignet le
         permet parmi HAUTEURS_LEVEE_M ; None si aucune ne convient."""
-        for hauteur in HAUTEURS_LEVEE_M:
-            angles, erreur = self._solution_orientee(
-                plan["cible"] + (0.0, 0.0, hauteur), plan["direction"],
-                plan["angles_cible"])
-            degres = angles_vers_degres(angles)
-            if erreur <= 0.015 and posture_sure(angles)[0] \
-                    and not any(limiter(sid, degres[sid])[1] for sid in AXES_BRAS):
-                return angles
+        # Loin du bras, garder l'inclinaison de la saisie en levant ne passe
+        # pas toujours (B5, 1er décembre 2026) : on essaie alors les autres.
+        x, y = plan["cible"][:2]
+        directions = [plan["direction"]] + [
+            direction_approche_par_dessus(x, y, a) for a in self.angles_approche]
+        for hauteur in self.hauteurs_levee:
+            for direction in directions:
+                angles, erreur = self._solution_orientee(
+                    plan["cible"] + (0.0, 0.0, hauteur), direction,
+                    plan["angles_cible"])
+                degres = angles_vers_degres(angles)
+                if erreur <= 0.015 and posture_sure(angles)[0] \
+                        and not any(limiter(sid, degres[sid])[1]
+                                    for sid in AXES_BRAS):
+                    return angles
         print("  aucune posture de levée dans les butées")
         return None
 
+    def _chemin_de_degagement(self, plan, bavard: bool = True):
+        """Postures pour lever quand la verticale est impossible, ou None.
+
+        Tout près de la base, le poignet bute dès que la pince monte (D8,
+        2 décembre 2026 : une pièce de 6 cm prise à 5,4 cm, pas plus de 6,5 cm
+        possibles, quelle que soit l'inclinaison) ; bras tendu, loin de la
+        base, monter sur place raccourcit la portée. On lève donc à peine,
+        puis l'on s'écarte de la base (près) ou l'on s'en rapproche (loin)
+        par pas de PAS_DEGAGEMENT_M en montant à chaque pas autant qu'on le
+        peut, jusqu'à pouvoir monter tout à fait. Avec des pièces voisines,
+        ce trajet bas les heurterait : apps.echecs doit s'en assurer.
+        """
+        import contextlib, io
+        cible = np.asarray(plan["cible"], dtype=float)
+        radial = np.array([cible[0], cible[1], 0.0])
+        radial /= np.linalg.norm(radial)
+        for sens, mot in ((1.0, "vers l'extérieur"), (-1.0, "vers la base")):
+            for levee in LEVEES_BASSES_M:
+                angles, erreur = self._solution_orientee(
+                    cible + (0.0, 0.0, levee), plan["direction"],
+                    plan["angles_cible"])
+                if erreur > 0.015 or not self._posture_valide(angles):
+                    continue
+                chemin, z = [angles], levee
+                for k in range(1, int(DEGAGEMENT_MAX_M / PAS_DEGAGEMENT_M) + 1):
+                    suivant = None
+                    for dz in (0.02, 0.01, 0.0):   # monter dès que possible
+                        point = cible + (0.0, 0.0, z + dz) \
+                            + sens * k * PAS_DEGAGEMENT_M * radial
+                        angles, erreur = self._solution_orientee(
+                            point, plan["direction"], chemin[-1])
+                        if erreur <= 0.015 and self._posture_valide(angles):
+                            suivant = (angles, z + dz, point)
+                            break
+                    if suivant is None:
+                        break
+                    angles, z, point = suivant
+                    chemin.append(angles)
+                    faux_plan = {"cible": point - (0.0, 0.0, z),
+                                 "direction": plan["direction"],
+                                 "angles_cible": angles}
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        haute = self._au_dessus(faux_plan)
+                    if haute is not None:
+                        chemin.append(haute)
+                        plan["levee_degagement"] = levee
+                        if bavard:
+                            print(f"  levée sur place impossible : "
+                                  f"{k * PAS_DEGAGEMENT_M * 100:.0f} cm {mot} "
+                                  f"en montant, puis montée")
+                        return chemin
+        return None
+
+    def _corriger_en_bas(self, plan, angles_bas) -> None:
+        """Correction visuelle au point bas d'une arrivée par le côté.
+
+        Sans elle, au bout de la portée, la pièce a été posée à cheval sur E1
+        et F1 (2 décembre 2026) : là, seule la cinématique guidait le bras.
+        Met à jour plan["cible"] et plan["angles_cible"] ; sans pastille
+        verte visible (la pièce tenue la cache souvent), on n'y touche pas.
+        """
+        levee = np.array([0.0, 0.0, plan["levee_degagement"]])
+        voulue = self._pastilles(angles_bas)["verte"][:2]
+        cible = np.asarray(plan["cible"], dtype=float)
+        correction = np.zeros(3)
+        angles = angles_bas
+        for _ in range(ITERATIONS_VISUELLES):
+            vues = self._mesurer_pastilles(angles)
+            if "verte" not in vues:
+                print("  pastille verte cachée : dépose sans correction")
+                break
+            ecart = vues["verte"] - voulue
+            print(f"  au point bas, mors à {np.linalg.norm(ecart) * 1000:.0f} "
+                  "mm de sa place")
+            if np.linalg.norm(ecart) <= TOLERANCE_VISUELLE_M:
+                break
+            correction[:2] -= ecart
+            if np.linalg.norm(correction) > CORRECTION_SERRAGE_MAX_M * 2:
+                print("  correction démesurée : ignorée")
+                correction[:] = 0.0
+                break
+            nouveaux, erreur = self._solution_orientee(
+                cible + levee + correction, plan["direction"], angles)
+            if erreur > 0.015 or not self._posture_valide(nouveaux):
+                correction[:2] += ecart
+                break
+            angles = nouveaux
+            self._aller(angles, VITESSE_CONTACT_DEG_S)
+        plan["cible"] = cible + correction
+        plan["angles_cible"] = angles
+
+    def _posture_valide(self, angles) -> bool:
+        degres = angles_vers_degres(angles)
+        return posture_sure(angles)[0] and not any(
+            limiter(sid, degres[sid])[1] for sid in AXES_BRAS)
+
+    def peut_lever(self, plan) -> bool:
+        """Levée possible depuis `plan`, directe ou par dégagement ?"""
+        import contextlib, io
+        with contextlib.redirect_stdout(io.StringIO()):
+            return self._au_dessus(plan) is not None \
+                or self._chemin_de_degagement(plan, bavard=False) is not None
+
     def soulever(self, plan) -> bool:
-        """Remonte verticalement depuis la posture de `plan`, orientation gardée."""
-        angles = self._au_dessus(plan)
-        return angles is not None and self._aller(angles, VITESSE_CONTACT_DEG_S)
+        """Remonte verticalement depuis la posture de `plan`, orientation
+        gardée ; trop près de la base, par un dégagement."""
+        import contextlib, io
+        with contextlib.redirect_stdout(io.StringIO()):
+            angles = self._au_dessus(plan)
+        if angles is not None:
+            return self._aller(angles, VITESSE_CONTACT_DEG_S)
+        chemin = self._chemin_de_degagement(plan)
+        if chemin is None:
+            print("  aucune posture de levée dans les butées")
+            return False
+        for angles in chemin:
+            if not self._aller(angles, VITESSE_CONTACT_DEG_S):
+                return False
+        return True
 
     def _charges(self) -> dict:
         return {sid: self.bras.charge(sid) for sid in AXES_SENTIS}
 
-    def _descendre_au_contact(self, plan) -> bool:
+    def _descendre_au_contact(self, plan, nom: str = "dépose",
+                              hauteur_inconnue: bool = False,
+                              depassement: float = DEPASSEMENT_CONTACT_M) -> bool:
         """Descend lentement vers la dépose et s'arrête quand l'objet touche.
+
+        Sert aussi à la saisie d'un objet plat : ce sont alors les mors, pince
+        ouverte, qui touchent la table.
+
+        `hauteur_inconnue` : on ne sait pas où est la surface (un plateau posé
+        sur la table). La détection est armée sur toute la descente, la
+        référence prise après DELAI_REFERENCE_S de mouvement ; la table reste
+        le plus bas où l'on descende.
 
         Le contact se lit dans la charge de l'épaule et du coude : la table
         soutient l'objet, donc le bras, et leur charge chute — d'environ 40
@@ -687,11 +1050,12 @@ class Application:
         """
         attendu = self._pastilles(plan["angles_cible"])["verte"][2]
         angles_bas, erreur = self._solution_orientee(
-            plan["cible"] - (0.0, 0.0, DEPASSEMENT_CONTACT_M), plan["direction"],
+            plan["cible"] - (0.0, 0.0, depassement), plan["direction"],
             plan["angles_cible"])
-        if erreur > 0.015 or self._posture_refusee("dépose", angles_bas) \
-                or self._pastilles(angles_bas)["verte"][2] < Z_MINI_MORS_M:
-            print("  descente de dépose refusée")
+        if erreur > 0.015 or self._posture_refusee(nom, angles_bas) \
+                or self._pastilles(angles_bas)["verte"][2] \
+                < Z_MINI_MORS_M - DEPASSEMENT_CONTACT_M:
+            print(f"  descente de {nom} refusée")
             return False
 
         self.asser.regler_vitesse(articulaire=VITESSE_POSE_DEG_S,
@@ -702,6 +1066,7 @@ class Application:
         from cinematique.ik import bras as chaine
         self.journal_contact = journal = []
         reference = None
+        confirmations = 0
         debut = time.monotonic()
         while time.monotonic() - debut < 20:
             charges = self._charges()
@@ -710,11 +1075,17 @@ class Application:
                        @ pastille)[2])
             journal.append({"t": time.monotonic() - debut, "z": z, **charges})
             signal = [sum(j[sid] for sid in AXES_SENTIS) for j in journal]
-            arme = z < attendu + ARMEMENT_CONTACT_M
+            if hauteur_inconnue:
+                arme = journal[-1]["t"] > DELAI_REFERENCE_S
+            else:
+                arme = z < attendu + ARMEMENT_CONTACT_M
             if arme and reference is None and len(journal) >= 8:
                 reference = float(np.median(signal[-8:]))
-            if reference is not None and \
-                    abs(np.mean(signal[-4:]) - reference) > SEUIL_CONTACT:
+            ecart = reference is not None and \
+                abs(np.mean(signal[-4:]) - reference) > SEUIL_CONTACT
+            confirmations = confirmations + 1 if ecart else 0
+            if confirmations >= (CONFIRMATIONS_CONTACT if hauteur_inconnue
+                                 else 1):
                 self.asser.immobiliser()
                 print(f"  table sentie, bout des mors à {z * 100:.1f} cm "
                       f"(attendu {attendu * 100:.1f})")
@@ -722,14 +1093,15 @@ class Application:
             consigne = self.asser.etat()["consigne_deg"]
             if max(abs(consigne[sid] - cibles_deg[sid]) for sid in AXES_BRAS) < 0.3:
                 self.asser.immobiliser()
-                print(f"  table non sentie, lâché au plus bas "
+                print(f"  table non sentie, arrêt au plus bas "
                       f"({z * 100:.1f} cm)")
                 break
             time.sleep(0.01)
         self._attendre_immobile()
         return True
 
-    def deposer(self, x: float, y: float) -> bool:
+    def deposer(self, x: float, y: float, hauteur_inconnue: bool = False,
+                hauteur_connue: bool = False) -> bool:
         """Pose l'objet tenu en (x, y), là où il aurait été pris, et remonte.
 
         Le transport passe à la verticale du point de dépose (HAUTEURS_LEVEE_M), pour que l'objet pendu sous la pince ne frotte pas la table. La
@@ -737,35 +1109,82 @@ class Application:
         pastilles : on dépose alors sur la seule foi de la cinématique.
         """
         print(f"  dépose en ({x:+.3f}, {y:+.3f})")
-        if not dans_zone(x, y):
+        if not self.zone(x, y):
             print("  hors de la zone de travail — dépose abandonnée")
             return False
         plan = self._planifier((x, y, self.hauteur), nom="dépose")
         if plan is None:
             return False
-        haute = self._au_dessus(plan)
+        import contextlib, io
+        with contextlib.redirect_stdout(io.StringIO()):
+            haute = self._au_dessus(plan)
+        chemin = None
         if haute is None:
-            return False
-        self._aller(haute, tolerance_deg=TOLERANCE_PASSAGE_DEG)
-        self._aller(plan["angles_pre"])
-        if self._mesurer_pastilles(plan["angles_pre"]):
-            if not self._corriger_par_la_vue(plan, nom="dépose"):
+            # Pas de verticale au-dessus de la dépose : on y arrive par le
+            # chemin de dégagement parcouru à l'envers.
+            chemin = self._chemin_de_degagement(plan)
+            if chemin is None:
+                print("  aucune posture de levée dans les butées")
+                return False
+            haute = chemin[-1]
+        self._aller(haute, self.vitesse_transport,
+                    tolerance_deg=TOLERANCE_PASSAGE_DEG)
+        if chemin is not None:
+            for angles in reversed(chemin[:-1]):
+                self._aller(angles, VITESSE_CONTACT_DEG_S)
+            self._corriger_en_bas(plan, chemin[0])
+        else:
+            self._aller(plan["angles_pre"], self.vitesse_transport)
+        # Seule la verte compte ici : l'objet tenu la cache souvent, et la rose
+        # seule, à 10 cm du bout, a donné le 30 novembre 2026 des écarts de
+        # 27 et 30 mm sous un pion tenu — dépose faussée, puis abandonnée.
+        if chemin is not None:
+            pass
+        elif "verte" in self._mesurer_pastilles(plan["angles_pre"]):
+            # Un objet tenu cache la pastille par moments : on garde alors la
+            # correction déjà faite (F4, 1er décembre 2026, dépose abandonnée).
+            if not self._corriger_par_la_vue(plan, nom="dépose",
+                                             tolerer_invisible=True):
                 return False
         else:
-            print("  pastilles cachées par l'objet : dépose sans correction")
+            print("  pastille verte cachée par l'objet : dépose sans correction")
         # Descendre lentement jusqu'à sentir la table, s'arrêter là sans
         # forcer, entrouvrir seulement, puis remonter lentement. Le 28
         # novembre 2026, déposé à la hauteur de saisie à vitesse normale puis
         # pince grande ouverte, le stick a été renversé : le bras tremblait
         # en forçant contre la table au moment de lâcher.
-        if not self._descendre_au_contact(plan):
+        if hauteur_connue:
+            # Hauteur connue : descendre lentement jusqu'au pied posé, sans
+            # écouter la charge. Le 1er décembre 2026, un faux contact a lâché
+            # une pièce 1 cm au-dessus du plateau.
+            angles_bas, erreur = self._solution_orientee(
+                plan["cible"] - (0.0, 0.0, DEPASSEMENT_PIECE_M),
+                plan["direction"], plan["angles_cible"])
+            if erreur > 0.015 or self._posture_refusee("dépose", angles_bas):
+                return False
+            self._aller(angles_bas, VITESSE_POSE_DEG_S)
+            self._attendre_immobile()
+        elif not self._descendre_au_contact(plan,
+                                            hauteur_inconnue=hauteur_inconnue):
             return False
         self.bras.ouvrir_pince(de=OUVERTURE_LACHER_DEG,
                                vitesse=VITESSE_PINCE_LACHER)
         time.sleep(0.2)
-        au_dessus = self._au_dessus(plan)
-        if au_dessus is not None:
-            self._aller(au_dessus, VITESSE_CONTACT_DEG_S)
+        if chemin is not None:
+            # D'abord droit vers le haut depuis la position corrigée : les
+            # mors entrouverts sont encore autour de la tête.
+            droit, erreur = self._solution_orientee(
+                np.asarray(plan["cible"]) + (0.0, 0.0,
+                                             plan["levee_degagement"]),
+                plan["direction"], plan["angles_cible"])
+            if erreur <= 0.015 and self._posture_valide(droit):
+                self._aller(droit, VITESSE_CONTACT_DEG_S)
+            for angles in chemin[1:]:
+                self._aller(angles, VITESSE_CONTACT_DEG_S)
+        else:
+            au_dessus = self._au_dessus(plan)
+            if au_dessus is not None:
+                self._aller(au_dessus, VITESSE_CONTACT_DEG_S)
         return True
 
     def repos(self):
@@ -780,7 +1199,7 @@ class Application:
         p = e["pince_xyz"]
         position, direction = self.vision.derniere()
         print(f"  pince   ({p[0]:+.3f}, {p[1]:+.3f}, {p[2]:+.3f}) m")
-        print(f"  cible   " + ("aucune" if position is None else
+        print("  cible   " + ("aucune" if position is None else
               f"({position[0]:+.3f}, {position[1]:+.3f}) m" +
               ("" if direction is None
                else f", axe {np.degrees(direction):+.0f}°")))

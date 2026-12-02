@@ -1,0 +1,22 @@
+{
+  "date": "2026-12-02 01:44:01",
+  "note": "coins des 64 cases (haut-gauche, haut-droit, bas-gauche, bas-droit), pixels ; \u00e0 refaire damier vide s'il bouge",
+  "coins_px": [
+    [
+      367.0,
+      314.0
+    ],
+    [
+      737.0,
+      351.0
+    ],
+    [
+      190.0,
+      637.0
+    ],
+    [
+      716.0,
+      698.0
+    ]
+  ]
+}
