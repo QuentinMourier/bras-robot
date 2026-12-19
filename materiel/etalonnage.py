@@ -103,10 +103,13 @@ LIMITES_DEG = {
     # Coût sur la zone atteignable, mesuré : le coeur (y de -0,10 à +0,10)
     # reste accessible à 100 %, les bords latéraux tombent à 43-57 % au-delà
     # de |y| = 0,20.
-    1: (-38.0, 45.0),
+    # Élargi le 2 décembre 2026, à la demande de l'utilisateur, pour les
+    # coins du damier près de la base (a8 demande +65°, h8 -54°) : au-dessus
+    # du damier, la multiprise et les câbles ne gênent pas.
+    1: (-64.0, 67.0),     # -56 : h8 tout juste ; support un peu plus loin (4 déc. 2026, vu par l'utilisateur)
     2: (-57.0, 139.0),    # butées réelles -60,7° / +142,5°
     3: (-143.0, 44.0),    # butées réelles -146,2° / +47,7°
-    4: (-94.0, 92.0),     # butées réelles -97,7° / +95,9°
+    4: (-94.0, 94.0),     # butées réelles -97,7° / +95,9°
     5: (-165.0, 156.0),   # butées réelles -168,0° / +159,3°
     6: (-95.0, 15.0),     # butées réelles -98,1° / +18,0°
 }

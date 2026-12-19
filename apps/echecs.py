@@ -1,21 +1,13 @@
-"""Déplacer des pièces d'échecs sur le plateau, en les prenant par la tête.
+"""Le damier et les pièces, vus par la caméra.
 
-    python -m apps.echecs --lister
-    python -m apps.echecs --de E4 --vers G5
+    python -m apps.echecs --caler     # damier vide : recaler la grille
+    python -m apps.echecs --lister    # pièces vues
 
-La caméra donne tout : la case de départ et d'arrivée (grille calée sur les
-quatre coins du damier, en pixels, voir --coins), la pièce la plus proche de
-la case de départ et la hauteur de son sommet. La hauteur vient du masque de
-la pièce : son pied, sur le plateau, donne l'axe ; la ligne d'image de son
-sommet, ramenée sur cet axe, donne la hauteur (vision.objets). Rien n'est
-mesuré à la main.
-
-Saisie (apps.suivi, Application.attraper avec `sommet`) : pince à peine
-ouverte (OUVERTURE_PIECE_DEG) pour ne pas accrocher les voisines, bout des
-mors sous le sommet, et serrage seulement quand la caméra voit le mors à sa
-place et la pièce toujours là. Sinon on remonte, on regarde à nouveau et on
-recommence (ESSAIS_SAISIE). La dépose pousse vers le bas jusqu'à sentir le
-plateau, puis entrouvre.
+La grille des 64 cases est calée sur les coins du damier, en pixels (calage
+enregistré dans plateau.json, damier vide). Les pièces se repèrent à leur
+couleur ; le bas de leur tache donne leur pied, sur le plateau. Prendre et
+poser : apps.manipulation (une partie : apps.partie ; un coup seul :
+python -m apps.partie --deplacer e7e5).
 """
 
 import argparse
@@ -28,8 +20,7 @@ import numpy as np
 
 import vision.objets as objets
 from apps.suivi import Application
-from apps.tournee import Tournee
-from materiel.etalonnage import PINCE_FERMEE
+from materiel.approche import aller_au_repos_asservi
 from vision.etalonnage_3d import pixel_vers_point, point_vers_pixel
 
 # Coins des 64 cases en pixels : haut-gauche, haut-droit, bas-gauche,
@@ -49,39 +40,58 @@ ACCORD_COINS_PX = 15
 VUE_DESSUS_M = (0.08, 0.58, -0.32, 0.22)   # x min, x max, y min, y max
 PAS_DESSUS_M = 0.001
 
-# Repérage des pièces à la couleur (voir Echecs.pieces), HSV d'OpenCV.
-TEINTE_BLANCHES = (9, 30)
-SATURATION_BLANCHES_MIN = 50   # le bras, blanc, est bien moins saturé
-VALEUR_BLANCHES_MIN = 70
-VALEUR_NOIRES_MAX = 45
+# Repérage des pièces à la couleur : vision.couleurs (Echecs.masques).
 AIRE_PIECE_MIN_PX = 150
 # On ne garde que ce qui a la taille d'une pièce.
 HAUTEUR_PIECE_M = (0.02, 0.10)
 RAYON_PIECE_MAX_M = 0.025
 DOUBLON_M = 0.02
 
-# Ouverture depuis PINCE_FERMEE, en degrés : assez pour entourer une tête,
-# pas assez pour toucher les cases voisines.
-OUVERTURE_PIECE_DEG = 32.0
-PROCHE_CASE_M = 0.025      # une pièce à plus de ça du centre n'est pas sur la case
-BOUGEE_M = 0.012           # pied déplacé de plus : un mors l'a poussée
-# (8 mm étaient trop justes près de la base, la pince cachant le pied : 9 mm
-# lus pour une pièce restée en place, D8, 2 décembre 2026)
-TOUJOURS_LA_M = 0.03       # au-delà, ce n'est plus la même pièce
-ESSAIS_SAISIE = 2
-# Près de la base, seule une approche presque verticale passe (H8, E8, C7 :
-# 0 à 4 mm d'erreur à 85-90°, contre 7 à 15 à 70°) ; au loin, il faut se coucher.
-ANGLES_APPROCHE_DEG = (70.0, 80.0, 85.0, 90.0, 60.0, 50.0, 40.0, 30.0, 20.0)
-MARGE_DAMIER_M = 0.01
-# Levée : le pied de la pièce tenue passe DEGAGEMENT_M au-dessus de la plus
-# haute des autres ; jamais moins que LEVEE_MIN_M.
-DEGAGEMENT_M = 0.01
-LEVEE_MIN_M = 0.04
+# Position d'une pièce par ajustement de sa silhouette (Echecs.ajuster_piece) :
+# socle puis corps (rayon, bas, haut ; haut None = sommet de la pièce).
+# Rayons ajustés sur 9 pions vus (16 décembre 2026) : le dessin plus gros
+# débordait de la tache et glissait.
+PROFIL_AJUSTEMENT = ((0.007, 0.0, 0.010), (0.005, 0.010, None))
+_ANGLES = np.linspace(0, 2 * np.pi, 20, endpoint=False)
+AJUSTEMENT_MARGE_PX = 30
+AJUSTEMENT_RAPPEL_M = 0.1
+# Bras vu dans l'image (Echecs.masque_bras) : maillons (servos de 24 mm de
+# section, plus les palonniers), et pince par ses capsules de collision.
+RAYON_BRAS_IMAGE_M = 0.03
+MARGE_BRAS_IMAGE_M = 0.004
+AJUSTEMENT_PAS = ((0.003, 0.027), (0.001, 0.003), (0.0005, 0.001))
+# Pince retrouvée sur l'image (Echecs.ajuster_pince) : doigts et capuchons.
+PINCE_MARGE_PX = 70
+PINCE_BOUT_DOIGT_M = 0.02    # bas du doigt dessiné au-dessus du capuchon
+PINCE_RAPPEL_M = 0.2         # tout le dessin par 20 cm : le bras est souvent à 1 cm de ses codeurs
+PINCE_POIDS_CAPUCHON = 2     # un pixel de capuchon vaut 3 pixels de doigt
+RAYON_CAPUCHON_IMAGE_M = 0.0045
+PINCE_DEMI_LARGEUR_M = 0.004   # + le rayon : 17 mm de large en tout
+PROCHE_CASE_M = 0.028      # demi-diagonale de case (26 mm) : pièce entre 4 cases encore vue
+MARGE_DAMIER_M = 0.01      # Plateau.contient : le damier, plus ce bord
+# Le pied vu est le bord de la tache côté caméra : le centre du pied est un
+# rayon plus loin.
+RAYON_PIED_M = 0.011
 IMAGES_VUES = 4
-# Bois dur sur plastique : 2,5° au-delà du calage n'ont pas suffi, le pion est
-# tombé au transport (1er décembre 2026). Serrer plus, transporter lentement.
-SERRAGE_PIECE_DEG = 8.0
-VITESSE_TRANSPORT_PIECE_DEG_S = 45.0   # 30 : sûr mais lent ; serrage de 8° suffisant
+# Pieds d'une tache : les bosses de son bord bas (côté caméra). Deux pièces
+# voisines se fondent souvent en une seule tache (d8-e8 ou g8-h8 au départ,
+# un cavalier poussé contre une tour) : chacune y laisse sa bosse, on en
+# tire un pied par pièce. Avant, une tache donnait un seul pied, son point
+# le plus bas : l'autre pièce n'était pas vue, ou vue à 40 mm de sa place.
+PIED_LARGEUR_M = 0.024
+PIED_SAILLIE_PX = 3.0
+# Pièce attendue mais pas vue à part (son pied ne fait pas bosse : une
+# voisine plus proche de la caméra la chevauche, roi e8 derrière la dame
+# d8) : on cherche le bord avant de son pied, demi-cercle entre la pièce
+# (au-dedans) et le damier (au-dehors), décalé de BORD_RECHERCHE_M au plus.
+BORD_RECHERCHE_M = 0.022
+BORD_PAS_M = 0.001
+BORD_ECART_M = 0.003          # points pris à ça de part et d'autre du bord
+BORD_DEMI_ANGLE_DEG = 75.0
+BORD_SCORE_MIN = 0.7          # rangée de pièces alignées sur l'axe de la caméra : 0,5-0,67, faux
+# Pied caché : la pièce se repère au haut de sa tête (pion : ronde, 12 mm).
+RAYON_TETE_PION_M = 0.006
+TETE_SCORE_MIN = 0.8
 
 
 def _vue_de_dessus(image, modele):
@@ -219,6 +229,10 @@ class Piece:
     y: float
     hauteur: float
     rayon: float
+    # Centre estimé depuis le pied seul (bas de la tache, côté caméra) : la
+    # pince noire au-dessus d'une pièce noire fond les deux taches et décale
+    # le centre, pas le pied (g8, 2 décembre 2026 : 26 mm lus, 0 réel).
+    par_le_pied: tuple = None
 
 
 FICHIER_CALAGE = Path(__file__).resolve().parent.parent / "plateau.json"
@@ -305,56 +319,433 @@ class Echecs:
     def __init__(self, app: Application, coins_px=COINS_PX):
         self.app = app
         self.plateau = Plateau(app.modele, coins_px)
-        self.tournee = Tournee(app, "bleu", app.hauteur)
-        app.vitesse_transport = VITESSE_TRANSPORT_PIECE_DEG_S
         self.recaler = False      # vrai : la prochaine détection fait foi
-        # Portée : la zone permise devient le damier repéré (la zone
-        # étalonnée s'arrête à x = 34 cm, soit aux colonnes E à H), et
-        # l'approche s'incline au besoin, jusqu'à 20°, pour aller plus loin.
-        app.zone = self.plateau.contient
-        app.angles_approche = ANGLES_APPROCHE_DEG
+        from vision.couleurs import Couleurs
+        self.couleurs = Couleurs()
+        self._etiquettes = (None, None)
+
+    def reference_couleur(self, image) -> np.ndarray:
+        """Couleur (BGR) des cases claires sur `image` : médiane de leur
+        milieu. Les pièces et le bras n'en couvrent qu'une petite part."""
+        import cv2
+        masque = np.zeros(image.shape[:2], np.uint8)
+        for f in range(8):
+            for r in range(8):
+                if (f + r) % 2 == 0:
+                    continue             # a1 (0, 0) est foncée
+                nom = "abcdefgh"[f] + str(r + 1)
+                s = np.array(self.plateau.sommets(nom))
+                c = s.mean(axis=0)
+                pts = [point_vers_pixel(x, y, 0.0, self.app.modele)
+                       for x, y in c + 0.5 * (s - c)]
+                cv2.fillConvexPoly(masque, np.array(pts, np.int32), 1)
+        return np.median(image[masque > 0], axis=0)
+
+    def classes_couleur(self, image) -> np.ndarray:
+        """Classe de couleur de chaque pixel (vision.couleurs), calculée une
+        fois par image."""
+        if self._etiquettes[0] is not image:
+            self._etiquettes = (image, self.couleurs.etiquettes(
+                image, self.reference_couleur(image)))
+        return self._etiquettes[1]
+
+    def masque_couleur(self, image, nom: str) -> np.ndarray:
+        """Pixels (uint8, 0/1) de la classe `nom` : claire, foncee, noire,
+        blanche, rose, vert, table, bras."""
+        return (self.classes_couleur(image) == self.couleurs.numero(nom)) \
+            .astype(np.uint8)
 
     # ------------------------------------------------------------------
+    def _camera_xy(self) -> np.ndarray:
+        import cv2
+        rotation, _ = cv2.Rodrigues(np.asarray(self.app.modele["rvec"]))
+        return (-rotation.T @ np.asarray(self.app.modele["tvec"]).reshape(3))[:2]
+
+    def masques(self, image) -> dict:
+        """{"blanche", "noire"} : pixels des pièces de chaque couleur."""
+        import cv2
+        resultat = {}
+        # Sur les 64 cases, pas de table : un pixel classé « fond » (table
+        # claire) y est le flanc éclairé d'une pièce blanche (tour h3 rayée
+        # blanche / fond, vue à 15 mm de sa place, 16 décembre 2026).
+        hg, hd, bg, bd = self.plateau.coins_px
+        damier = np.zeros(image.shape[:2], np.uint8)
+        cv2.fillConvexPoly(damier, np.array([hg, hd, bd, bg], np.int32), 1)
+        fond = self.masque_couleur(image, "fond") & damier
+        for couleur in ("blanche", "noire"):
+            brut = self.masque_couleur(image, couleur)
+            if couleur == "blanche":
+                brut = brut | fond
+            masque = cv2.morphologyEx(brut, cv2.MORPH_OPEN,
+                                      np.ones((3, 3), np.uint8))
+            masque = cv2.morphologyEx(masque, cv2.MORPH_CLOSE,
+                                      np.ones((5, 5), np.uint8))
+            # Trous bouchés : les reflets d'une pièce noire vernie sont gris,
+            # pas noirs (h1, h5 troués, 16 décembre 2026) ; une pièce n'a pas
+            # de trou.
+            contours, _ = cv2.findContours(masque, cv2.RETR_EXTERNAL,
+                                           cv2.CHAIN_APPROX_SIMPLE)
+            cv2.drawContours(masque, contours, -1, 1, -1)
+            resultat[couleur] = masque
+        return resultat
+
+    # ------------------------------------------------------------------
+    # Pièces attendues dessinées, comparées à l'image (4 décembre 2026)
+    # ------------------------------------------------------------------
+    # Les taches de couleur se fondent dès que les pièces se cachent : sur la
+    # rangée 1 vue de biais, 3 blanches sur 16 étaient trouvées. On dessine
+    # plutôt chaque pièce attendue (socle et corps cylindriques, de la plus
+    # lointaine à la plus proche : les proches cachent les lointaines) et on
+    # compte les pixels où le dessin et les couleurs de l'image s'accordent.
+    def dessin(self, pieces, forme) -> np.ndarray:
+        """Image des étiquettes (0 rien, 1 blanche, 2 noire) des `pieces`
+        [(x, y, hauteur, blanche ?)], les proches devant les lointaines."""
+        import cv2
+        image = np.zeros(forme[:2], np.uint8)
+        cam = self._camera_xy()
+        for x, y, h, blanche in sorted(
+                pieces, key=lambda p: -np.hypot(p[0] - cam[0], p[1] - cam[1])):
+            cv2.fillConvexPoly(image, self.contour_piece((x, y), h),
+                               1 if blanche else 2)
+        return image
+
+    def etiquettes(self, image) -> np.ndarray:
+        """Étiquettes vues (0, 1 blanche, 2 noire ; la noire l'emporte)."""
+        m = self.masques(image)
+        vues = np.zeros(image.shape[:2], np.uint8)
+        vues[m["blanche"] > 0] = 1
+        vues[m["noire"] > 0] = 2
+        return vues
+
+    @staticmethod
+    def accord(dessin, vues, inconnu=None) -> int:
+        """Pixels où dessin et image s'accordent, moins ceux où ils
+        diffèrent (là où l'un des deux montre une pièce). Les pixels à 1
+        dans `inconnu` (le bras : ses servos sont noirs) ne comptent pas."""
+        zone = (dessin > 0) | (vues > 0)
+        if inconnu is not None:
+            zone &= inconnu == 0
+        egal = (dessin == vues) & zone
+        return int(egal.sum() - (zone.sum() - egal.sum()))
+
+    def contour_piece(self, xy, hauteur: float) -> np.ndarray:
+        """Contour (pixels) d'une pièce debout en `xy` : socle et corps
+        (PROFIL_AJUSTEMENT), projetés d'un coup."""
+        import cv2
+        m = self.app.modele
+        points = []
+        for rayon, bas, haut in PROFIL_AJUSTEMENT:
+            haut = hauteur if haut is None else haut
+            for z in (bas + Z_PLATEAU_M, haut + Z_PLATEAU_M):
+                points += [(xy[0] + rayon * np.cos(a), xy[1] + rayon * np.sin(a), z)
+                           for a in _ANGLES]
+        px, _ = cv2.projectPoints(np.array(points), np.asarray(m["rvec"], float),
+                                  np.asarray(m["tvec"], float),
+                                  np.asarray(m["K"], float),
+                                  np.asarray(m["dist"], float))
+        return cv2.convexHull(px.reshape(-1, 2).astype(np.float32)) \
+            .astype(np.int32)
+
+    def masque_bras(self, q, forme, pince=None) -> np.ndarray:
+        """Pixels (uint8, 1) où se trouve le bras dans la pose `q` (5 angles,
+        rad) : chaque maillon, d'une articulation à la suivante, en boule de
+        RAYON_BRAS_IMAGE_M promenée le long, et les doigts de la pince
+        (`pince`, modèle Pince : ses capsules de collision, élargies de
+        MARGE_BRAS_IMAGE_M). Le bras est à sa
+        place connue, les pièces à la leur : ses pixels noirs (servos) ne
+        sont pas des pièces (h8 lu 14 mm à côté, servo du bras au repos
+        collé à lui dans l'image, 16 décembre 2026)."""
+        import cv2
+        from cinematique.jacobienne import reperes
+        m = self.app.modele
+        rvec, tvec = np.asarray(m["rvec"], float), np.asarray(m["tvec"], float)
+        K, dist = np.asarray(m["K"], float), np.asarray(m["dist"], float)
+        axe_x = cv2.Rodrigues(rvec)[0][0]     # axe x de l'image, repère bras
+        rep = reperes(q)
+        troncons = [(rep[i][:3, 3], rep[i + 1][:3, 3], RAYON_BRAS_IMAGE_M)
+                    for i in range(len(rep) - 1)]
+        if pince is not None:
+            outil = rep[-1]
+            for a, b, rayon in pince.capsules(20.0):
+                troncons.append((outil[:3, :3] @ a + outil[:3, 3],
+                                 outil[:3, :3] @ b + outil[:3, 3],
+                                 rayon + MARGE_BRAS_IMAGE_M))
+        masque = np.zeros(forme[:2], np.uint8)
+        for a, b, rayon in troncons:
+            n = max(2, int(np.linalg.norm(b - a) / 0.005) + 1)
+            points = np.linspace(a, b, n)
+            bords = points + rayon * axe_x
+            px = cv2.projectPoints(np.vstack([points, bords]), rvec, tvec, K,
+                                   dist)[0].reshape(-1, 2)
+            for c, bord in zip(px[:n], px[n:]):
+                r = int(np.ceil(np.linalg.norm(bord - c)))
+                if -r < c[0] < forme[1] + r and -r < c[1] < forme[0] + r:
+                    cv2.circle(masque, (int(c[0]), int(c[1])), r, 1, -1)
+        return masque
+
+    def _dessin_pince(self, q, ouverture, pince, decalage, origine, forme):
+        """Pince projetée (repère image décalé de `origine`, taille `forme`) :
+        0 rien, 1 doigts, 2 capuchon rose, 3 capuchon vert. Tout l'outil est
+        décalé de `decalage` (x, y, m). Peinte du plus loin au plus près de
+        la caméra : un capuchon derrière un doigt est caché par lui."""
+        import cv2
+        from cinematique.jacobienne import reperes
+        m = self.app.modele
+        rvec, tvec = np.asarray(m["rvec"], float), np.asarray(m["tvec"], float)
+        K, dist = np.asarray(m["K"], float), np.asarray(m["dist"], float)
+        R = cv2.Rodrigues(rvec)[0]
+        T = reperes(q)[-1]
+        d = np.array([decalage[0], decalage[1], 0.0])
+        boules = []                       # (centre 3D, rayon, étiquette)
+        # Le bas de chaque doigt seulement (au-dessus, sa forme s'écarte des
+        # capsules de collision), et son capuchon.
+        doigts = pince.capsules(ouverture)[:2]
+        for (a, b, _), c, etiquette in zip(
+                doigts, (pince.verte, pince.bout_mobile(ouverture)), (3, 2)):
+            sens = (b - a) / np.linalg.norm(b - a)
+            # Doigt et capuchon (un manchon) sont larges en travers des
+            # mors (axe y de la pince) : 17 mm vus en b6 et h7.
+            for w in np.linspace(-PINCE_DEMI_LARGEUR_M, PINCE_DEMI_LARGEUR_M, 5):
+                c_w = c + np.array([0.0, w, 0.0])
+                for t in np.linspace(2 * RAYON_CAPUCHON_IMAGE_M,
+                                     PINCE_BOUT_DOIGT_M, 6):
+                    boules.append((T[:3, :3] @ (c_w + t * sens) + T[:3, 3] + d,
+                                   RAYON_CAPUCHON_IMAGE_M, 1))
+                boules.append((T[:3, :3] @ c_w + T[:3, 3] + d,
+                               RAYON_CAPUCHON_IMAGE_M, etiquette))
+        centres = np.array([c for c, _, _ in boules])
+        bords = centres + np.array([r for _, r, _ in boules])[:, None] * R[0]
+        px = cv2.projectPoints(np.vstack([centres, bords]), rvec, tvec, K,
+                               dist)[0].reshape(-1, 2) - origine
+        n = len(boules)
+        profondeur = (centres @ R.T + tvec.reshape(3))[:, 2]
+        # Du plus loin au plus près de la caméra, boule par boule : en prise
+        # penchée, le doigt passe devant son capuchon (g2 à 60°).
+        ordre = np.argsort(-profondeur)
+        dessin = np.zeros(forme, np.uint8)
+        for i in ordre:
+            r = max(1, int(round(np.linalg.norm(px[n + i] - px[i]))))
+            cv2.circle(dessin, (int(round(px[i][0])), int(round(px[i][1]))),
+                       r, int(boules[i][2]), -1)
+        return dessin
+
+    def ajuster_pince(self, image, q, ouverture, pince):
+        """Décalage (x, y, m) de la pince vue sur `image` par rapport à son
+        modèle (angles lus `q`, `ouverture`) : celui où doigts blancs et
+        capuchons dessinés collent le mieux aux couleurs vues. Un capuchon
+        caché par une pièce ne compte pas comme absent : les pixels des
+        pièces (noires, blanches) ne disent rien, elles peuvent être devant.
+        Le centre d'un bout de capuchon visible n'est plus pris pour le
+        sien (h7 : rose et vert cachés par les pions, bord rose lu comme
+        centre, pion poussé en fermant, 16 décembre 2026). Rend (décalage,
+        part) : part des pixels de pince attendus non cachés qui ont leur
+        couleur."""
+        cl = self.classes_couleur(image)
+        C = self.couleurs
+        dessin0 = self._dessin_pince(q, ouverture, pince, (0.0, 0.0),
+                                     np.zeros(2), cl.shape)
+        v, u = np.nonzero(dessin0)
+        if len(u) == 0:
+            return np.zeros(2), 0.0
+        marge = PINCE_MARGE_PX
+        x0, y0 = max(u.min() - marge, 0), max(v.min() - marge, 0)
+        x1 = min(u.max() + marge + 1, cl.shape[1])
+        y1 = min(v.max() + marge + 1, cl.shape[0])
+        vu = cl[y0:y1, x0:x1]
+        attendu = {1: vu == C.numero("bras"), 2: vu == C.numero("rose"),
+                   3: vu == C.numero("vert")}
+        piece = (vu == C.numero("noire")) | (vu == C.numero("blanche"))
+        # Hors du dessin, seul le rose et le vert vus comptent contre : le
+        # blanc autour est le haut des doigts, le corps, ou le mur du fond.
+        capuchon_vu = attendu[2] | attendu[3]
+        origine = np.array([x0, y0], float)
+        rappel = float((dessin0 > 0).sum()) / PINCE_RAPPEL_M
+
+        def note(dxy, avec_part=False):
+            d = self._dessin_pince(q, ouverture, pince, dxy, origine, vu.shape)
+            bon = np.zeros(vu.shape, bool)
+            for e, vrai in attendu.items():
+                bon |= (d == e) & vrai
+            dedans = (d > 0) & ~piece
+            mauvais = (dedans & ~bon) | ((d == 0) & capuchon_vu)
+            caps = (d >= 2) & bon
+            s = int(bon.sum()) + PINCE_POIDS_CAPUCHON * int(caps.sum()) \
+                - int(mauvais.sum()) - rappel * float(np.linalg.norm(dxy))
+            if avec_part:
+                # Part des capuchons attendus (hors pièces devant) qui ont
+                # leur couleur : le blanc des doigts, à l'ombre, passe pour
+                # la table et ne dit pas si la pince est bien vue.
+                attendus = (d >= 2) & ~piece
+                return s, float(caps.sum()) / max(int(attendus.sum()), 1)
+            return s
+
+        meilleur = np.zeros(2)
+        for pas, portee in AJUSTEMENT_PAS:
+            pas_ = np.arange(-portee, portee + 1e-9, pas)
+            meilleur = max((meilleur + (dx, dy) for dx in pas_ for dy in pas_),
+                           key=note)
+        return meilleur, note(meilleur, True)[1]
+
+    def ajuster_piece(self, masque, xy0, hauteur: float, autres=(),
+                      inconnu=None) -> np.ndarray:
+        """Position (x, y) de la pièce vue sur `masque` (sa couleur) près de
+        `xy0` : celle où son contour dessiné colle le mieux au masque (pixels
+        d'accord, dedans comme autour). Les pixels des `autres` pièces
+        [(xy, hauteur)] proches, et ceux à 1 dans `inconnu` (le bras), sont
+        écartés. Toute la silhouette compte, pas
+        seulement le bord du pied : en a8, le pied seul était lu 11 mm à côté
+        (pion posé au centre à la main, 16 décembre 2026)."""
+        import cv2
+        x, y, w, h = cv2.boundingRect(self.contour_piece(xy0, hauteur))
+        m = AJUSTEMENT_MARGE_PX
+        x0, y0 = max(x - m, 0), max(y - m, 0)
+        x1 = min(x + w + m, masque.shape[1])
+        y1 = min(y + h + m, masque.shape[0])
+        vu = masque[y0:y1, x0:x1] > 0
+        exclu = np.zeros(vu.shape, np.uint8)
+        for xy, ha in autres:
+            if np.linalg.norm(np.asarray(xy) - xy0) < 0.08:
+                cv2.fillConvexPoly(exclu, self.contour_piece(xy, ha) - [x0, y0], 1)
+        if inconnu is not None:
+            exclu |= inconnu[y0:y1, x0:x1]
+        zone = exclu == 0
+        # Rappel vers xy0, faible : une silhouette entière par
+        # AJUSTEMENT_RAPPEL_M d'écart. Une pièce poussée de 1 cm gagne bien
+        # plus (sa silhouette entière se déplace) ; mais une pièce dont le
+        # haut est caché (bras au repos devant g8) ne glisse plus de 29 mm
+        # sur les pixels mal expliqués des voisines (16 décembre 2026).
+        d0 = np.zeros(vu.shape, np.uint8)
+        cv2.fillConvexPoly(d0, self.contour_piece(xy0, hauteur) - [x0, y0], 1)
+        rappel = float(d0.sum()) / AJUSTEMENT_RAPPEL_M
+        xy0 = np.asarray(xy0, dtype=float)
+
+        def accord(xy):
+            dessin = np.zeros(vu.shape, np.uint8)
+            cv2.fillConvexPoly(dessin, self.contour_piece(xy, hauteur) - [x0, y0], 1)
+            return int(((dessin > 0) == vu)[zone].sum()) \
+                - rappel * float(np.linalg.norm(xy - xy0))
+
+        meilleur = np.asarray(xy0, dtype=float)
+        for pas, portee in AJUSTEMENT_PAS:
+            pas_ = np.arange(-portee, portee + 1e-9, pas)
+            meilleur = max((meilleur + (dx, dy) for dx in pas_ for dy in pas_),
+                           key=accord)
+        return meilleur
+
+    def part_visible(self, masque, xy, hauteur: float, autres=(),
+                     inconnu=None) -> float:
+        """Part du contour de la pièce en `xy` (moins ce que cachent les
+        `autres` plus proches de la caméra) qui a sa couleur sur `masque`."""
+        import cv2
+        cam = self._camera_xy()
+        dessin = np.zeros(masque.shape[:2], np.uint8)
+        cv2.fillConvexPoly(dessin, self.contour_piece(xy, hauteur), 1)
+        d = np.linalg.norm(np.asarray(xy) - cam)
+        for a, ha in autres:
+            if np.linalg.norm(np.asarray(a) - cam) < d \
+                    and np.linalg.norm(np.asarray(a) - xy) < 0.08:
+                cv2.fillConvexPoly(dessin, self.contour_piece(a, ha), 0)
+        if inconnu is not None:
+            dessin[inconnu > 0] = 0
+        visible = dessin > 0
+        if visible.sum() < 30:
+            return 0.0
+        return float((masque[visible] > 0).mean())
+
     def pieces(self, image) -> list:
         """Pièces vues dans `image`, repérées à leur couleur.
 
         YOLOE voyait un pion à 0,014 de confiance, une image sur deux, et
         tronquait les masques : hauteur d'un pion lue 3,0 cm au lieu de 3,8,
-        d'où des prises trop basses (1er décembre 2026). Sur ce damier roux
-        (teinte 1 à 5), les pièces claires sont jaunes (teinte 15 à 17) et
-        les foncées bien plus sombres (V < 40 contre plus de 90).
+        d'où des prises trop basses (1er décembre 2026). Couleurs :
+        vision.couleurs (Echecs.masques).
         """
         import cv2
 
-        hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
-        teinte, saturation, valeur = cv2.split(hsv)
         hg, hd, bg, bd = self.plateau.coins_px
         damier = np.array([hg, hd, bd, bg], np.float32)
-        trouvees = []
-        for couleur, masque in (
-                ("blanche", (teinte >= TEINTE_BLANCHES[0])
-                 & (teinte <= TEINTE_BLANCHES[1])
-                 & (saturation > SATURATION_BLANCHES_MIN)
-                 & (valeur > VALEUR_BLANCHES_MIN)),
-                ("noire", valeur < VALEUR_NOIRES_MAX)):
-            masque = cv2.morphologyEx(masque.astype(np.uint8), cv2.MORPH_OPEN,
-                                      np.ones((3, 3), np.uint8))
-            masque = cv2.morphologyEx(masque, cv2.MORPH_CLOSE,
-                                      np.ones((5, 5), np.uint8))
+        # Les 64 cases, plus 4 % (13 mm) : une pièce poussée sur le bord du
+        # damier (h7, 2 décembre 2026) reste vue, et le bras va la chercher.
+        centre = damier.mean(axis=0)
+        damier = centre + 1.04 * (damier - centre)
+        trouvees, candidates = [], []
+        for couleur, masque in self.masques(image).items():
             n, etiquettes, stats, _ = cv2.connectedComponentsWithStats(masque)
             for i in range(1, n):
                 if stats[i, cv2.CC_STAT_AREA] < AIRE_PIECE_MIN_PX:
                     continue
                 composante = etiquettes == i
                 vs, us = np.nonzero(composante)
-                pied = (float(us[vs >= vs.max() - 3].mean()), float(vs.max()))
-                if cv2.pointPolygonTest(damier, pied, False) < 0:
+                pieds = [p for p in self._pieds(us, vs)
+                         if cv2.pointPolygonTest(damier, p, False) >= 0]
+                if not pieds:
                     continue          # hors du damier : câble, bras, ombre
                 x, y, hauteur, rayon, *_ = objets.localiser(composante,
                                                             self.app.modele)
-                o = Piece(couleur, x, y, hauteur, rayon)
-                trouvees.extend(self._retenir(o, trouvees))
+                for pied in pieds:
+                    sol = self._sol(pied)
+                    if len(pieds) == 1:
+                        o = Piece(couleur, x, y, hauteur, rayon, sol)
+                    else:             # tache de plusieurs pièces
+                        o = Piece(couleur, sol[0], sol[1], hauteur, 0.0, sol)
+                    candidates.append((int(stats[i, cv2.CC_STAT_AREA]), o))
+        # Une même pièce vue des deux couleurs (pion noir en bois dont la
+        # face éclairée par la lampe passe pour du bois clair, 4 décembre
+        # 2026) : la noire l'emporte. Le masque noir (très sombre) ne prend
+        # ni le damier ni le bois clair ; le masque clair, lui, prend aussi
+        # les cases claires sous la lampe.
+        for _, o in sorted(candidates,
+                           key=lambda c: (c[1].couleur != "noire", -c[0])):
+            trouvees.extend(self._retenir(o, trouvees))
         return trouvees
+
+    def _sol(self, pied) -> tuple:
+        """Centre (x, y) du pied d'une pièce dont le bord côté caméra est au
+        pixel `pied`."""
+        sol = np.array(pixel_vers_point(*pied, Z_PLATEAU_M,
+                                        self.app.modele))[:2]
+        vers_camera = self._camera_xy() - sol
+        sol = sol - RAYON_PIED_M * vers_camera / np.linalg.norm(vers_camera)
+        return float(sol[0]), float(sol[1])
+
+    def _pieds(self, us, vs) -> list:
+        """Pixels (u, v) du bord côté caméra de chaque pied d'une tache : les
+        bosses de son bord bas, larges d'un pied au moins."""
+        from scipy.signal import find_peaks
+
+        u0 = int(us.min())
+        bas = np.full(int(us.max()) - u0 + 1, -1.0)
+        np.maximum.at(bas, us - u0, vs.astype(float))
+        trous = bas < 0
+        if trous.any():
+            bas[trous] = np.interp(np.flatnonzero(trous),
+                                   np.flatnonzero(~trous), bas[~trous])
+        # Largeur d'un pied en pixels, là où est la tache.
+        k = int(np.argmax(bas))
+        sol = np.array(pixel_vers_point(u0 + k, bas[k], Z_PLATEAU_M,
+                                        self.app.modele))[:2]
+        vers_camera = self._camera_xy() - sol
+        travers = np.array([-vers_camera[1], vers_camera[0]])
+        travers *= PIED_LARGEUR_M / np.linalg.norm(travers)
+        a = point_vers_pixel(sol[0], sol[1], Z_PLATEAU_M, self.app.modele)
+        b = point_vers_pixel(sol[0] + travers[0], sol[1] + travers[1],
+                             Z_PLATEAU_M, self.app.modele)
+        largeur = max(6.0, float(np.hypot(b[0] - a[0], b[1] - a[1])))
+        noyau = np.ones(max(1, int(largeur / 4))) / max(1, int(largeur / 4))
+        lisse = np.convolve(np.pad(bas, len(noyau), mode="edge"), noyau,
+                            mode="same")[len(noyau):-len(noyau)]
+        pics, _ = find_peaks(np.concatenate([[-1e9], lisse, [-1e9]]),
+                             distance=max(3, int(0.6 * largeur)),
+                             prominence=PIED_SAILLIE_PX)
+        pieds = []
+        for pic in pics - 1:
+            v = bas[pic]
+            garde = (np.abs(us - (u0 + pic)) <= largeur / 2) & (vs >= v - 3)
+            if garde.any():
+                pieds.append((float(us[garde].mean()), float(v)))
+        if not pieds:
+            pieds = [(float(us[vs >= vs.max() - 3].mean()), float(vs.max()))]
+        return pieds
 
     def _retenir(self, o, trouvees) -> list:
         """[o] si c'est une pièce plausible sur une case, sinon []."""
@@ -369,8 +760,9 @@ class Echecs:
         return [o]
 
     def regarder(self) -> list:
-        """S'écarter, photographier, rendre les pièces vues."""
-        self.tournee.observer()
+        """S'écarter (pince dressée, hors du champ), photographier, rendre
+        les pièces vues."""
+        aller_au_repos_asservi(self.app.asser)
         self.app._attendre_immobile()
         # Le plateau bouge (poussé par la pince, ou par la main) : recaler.
         # YOLOE, à seuil bas, voit une pièce sur une image et pas sur la
@@ -420,260 +812,18 @@ class Echecs:
                     vues.append(p)
         return vues
 
-    def faisable(self, point, sommet: float) -> bool:
-        """Saisie ou dépose d'une pièce de dessus `sommet` possible en `point`,
-        levée comprise ?"""
-        if not self.app.zone(*point):   # le damier, plus le cimetière en partie
-            return False
-        hauteur = self.app.hauteur_pour_sommet(*point, sommet)
-        if hauteur is None:
-            return False
-        plan = self.app._planifier((*point, hauteur), nom="essai")
-        return plan is not None and self.app.peut_lever(plan)
-
-    def regler_levee(self, pieces, tenue) -> float:
-        """Levée telle que le pied de la pièce tenue passe au-dessus des
-        autres, à DEGAGEMENT_M près ; rend la levée minimale."""
-        autres = [p.hauteur for p in pieces if p is not tenue]
-        levee = max(autres, default=0.0) + DEGAGEMENT_M
-        levee = max(levee, LEVEE_MIN_M)
-        self.app.hauteurs_levee = (levee + 0.02, levee + 0.01, levee)
-        return levee
-
-    def poser(self, case: str, sommet: float) -> bool:
-        """Pose la pièce tenue (dessus à `sommet`) sur `case`."""
-        self.regarder()
-        cible = self.plateau.case(case)
-        hauteur = self.app.hauteur_pour_sommet(*cible, sommet)
-        if hauteur is None:
-            return False
-        self.app.hauteur = hauteur
-        return self.app.deposer(*cible, hauteur_connue=True)
-
     def lister(self) -> None:
         for p in self.regarder():
-            acces = "accessible" if self.faisable((p.x, p.y), p.hauteur) \
-                else "hors de portée"
             print(f"  {self.plateau.nom_de(p.x, p.y)} : pièce {p.couleur} de "
-                  f"{p.hauteur * 100:.1f} cm ({p.x:+.3f}, {p.y:+.3f}), {acces}")
-
-    def _verificateur(self, piece):
-        """piece_en_place(image) pour Application.attraper."""
-        def piece_en_place(image):
-            proches = [p for p in self.pieces(image)
-                       if np.hypot(p.x - piece.x, p.y - piece.y) < TOUJOURS_LA_M]
-            if not proches:
-                return None          # cachée par la pince : on ne sait pas
-            ecart = min(np.hypot(p.x - piece.x, p.y - piece.y) for p in proches)
-            print(f"  pièce vue à {ecart * 1000:.0f} mm de sa place")
-            return bool(ecart <= BOUGEE_M)   # pas un np.bool_ : testé par « is False »
-        return piece_en_place
-
-    def angles_possibles(self, point, sommet: float, parmi=None) -> list:
-        """Inclinaisons d'approche (parmi ANGLES_APPROCHE_DEG) avec lesquelles
-        saisir ou poser en `point` une pièce de dessus `sommet`, levée
-        comprise."""
-        gardes = self.app.angles_approche
-        try:
-            possibles = []
-            for angle in (ANGLES_APPROCHE_DEG if parmi is None else parmi):
-                self.app.angles_approche = (angle,)
-                if self.faisable(point, sommet):
-                    possibles.append(angle)
-            return possibles
-        finally:
-            self.app.angles_approche = gardes
-
-    def deplacer(self, depart: str, arrivee: str) -> bool:
-        """Déplace la pièce de `depart` en `arrivee`, par un relais au besoin.
-
-        La pièce tourne avec la pince : posée avec une autre inclinaison que
-        celle de sa saisie, elle arrive penchée et tombe (D8 pris à 80°, posé
-        en E1 à 40°, 2 décembre 2026). Saisie et dépose se font donc avec le
-        même angle ; si aucun ne convient aux deux cases, la pièce passe par
-        une case libre intermédiaire, où on la reprend avec le second angle.
-        """
-        vues = self.regarder()
-        centre = self.plateau.case(depart)
-        pieces = [p for p in vues
-                  if np.hypot(p.x - centre[0], p.y - centre[1]) < PROCHE_CASE_M]
-        if not pieces:
-            print(f"  aucune pièce vue sur {depart}")
-            return False
-        piece = min(pieces, key=lambda p: np.hypot(p.x - centre[0],
-                                                   p.y - centre[1]))
-        self.regler_levee(vues, piece)
-        import contextlib, io
-        with contextlib.redirect_stdout(io.StringIO()):
-            au_depart = self.angles_possibles((piece.x, piece.y), piece.hauteur)
-            a_l_arrivee = self.angles_possibles(self.plateau.case(arrivee),
-                                                piece.hauteur)
-        print(f"  angles possibles : {depart} {au_depart}, "
-              f"{arrivee} {a_l_arrivee}")
-        if not au_depart or not a_l_arrivee:
-            print(f"  {depart if not au_depart else arrivee} inaccessible "
-                  "pour cette pièce — rien pris")
-            return False
-        communs = [a for a in au_depart if a in a_l_arrivee]
-        if communs:
-            return self._deplacer_avec(depart, arrivee, communs[0])
-        relais = self._relais(vues, piece, depart, arrivee, au_depart,
-                              a_l_arrivee)
-        if relais is None:
-            print("  aucun angle commun ni case relais — rien pris")
-            return False
-        case, angle1, angle2 = relais
-        print(f"  pas d'angle commun : relais par {case} "
-              f"({angle1:.0f}° puis {angle2:.0f}°)")
-        return self._deplacer_avec(depart, case, angle1) \
-            and self._deplacer_avec(case, arrivee, angle2)
-
-    def _relais(self, vues, piece, depart, arrivee, au_depart, a_l_arrivee):
-        """(case libre, angle de dépose, angle de reprise), ou None. On essaie
-        les cases libres de la plus proche du milieu du trajet à la plus
-        loin."""
-        import contextlib, io
-        milieu = (self.plateau.case(depart) + self.plateau.case(arrivee)) / 2
-        libres = [c + r for c in COLONNES for r in RANGEES
-                  if c + r not in (depart, arrivee)
-                  and all(np.hypot(*(self.plateau.case(c + r) - (p.x, p.y)))
-                          > PROCHE_CASE_M for p in vues)]
-        libres.sort(key=lambda n: np.linalg.norm(self.plateau.case(n) - milieu))
-        for case in libres:
-            with contextlib.redirect_stdout(io.StringIO()):
-                ici = self.angles_possibles(
-                    self.plateau.case(case), piece.hauteur,
-                    parmi=[a for a in ANGLES_APPROCHE_DEG
-                           if a in au_depart or a in a_l_arrivee])
-            un = [a for a in au_depart if a in ici]
-            deux = [a for a in a_l_arrivee if a in ici]
-            if un and deux:
-                return case, un[0], deux[0]
-        return None
-
-    def executer(self, depart_xy, arrivee_xy, sommet: float, angle: float,
-                 verifier: bool = True) -> bool:
-        """Déplace une pièce connue (position, hauteur) sans repérage
-        préalable : saisie et dépose à l'inclinaison `angle`. Pour une partie,
-        où le jeu connaît la position et où chaque détour par la pose
-        d'observation coûtait plusieurs secondes."""
-        gardes = self.app.angles_approche
-        self.app.angles_approche = (angle,)
-        piece = Piece("?", float(depart_xy[0]), float(depart_xy[1]), sommet,
-                      0.009)
-        try:
-            for _ in range(ESSAIS_SAISIE):
-                if self.app.attraper(
-                        np.array(depart_xy, dtype=float), None, sommet=sommet,
-                        ouverture=OUVERTURE_PIECE_DEG,
-                        piece_en_place=self._verificateur(piece)
-                        if verifier else None,
-                        serrage=SERRAGE_PIECE_DEG) or self.app.serree:
-                    break
-                print("  pas de serrage : nouvel essai")
-            else:
-                return False
-            if not self.app.soulever(self.app.derniere_saisie):
-                print("  levée impossible")
-                return False
-            if not self.app.deposer(*arrivee_xy, hauteur_connue=True):
-                print("  dépose impossible : la pièce retourne à sa place")
-                self.app.deposer(*depart_xy, hauteur_connue=True)
-                return False
-            return True
-        finally:
-            self.app.angles_approche = gardes
-
-    def _deplacer_avec(self, depart: str, arrivee: str, angle: float) -> bool:
-        """Un déplacement, saisie et dépose à la même inclinaison `angle`."""
-        gardes = self.app.angles_approche
-        self.app.angles_approche = (angle,)
-        try:
-            print(f"  {depart} → {arrivee}, approche à {angle:.0f}°")
-            return self._deplacer_simple(depart, arrivee)
-        finally:
-            self.app.angles_approche = gardes
-
-    def _deplacer_simple(self, depart: str, arrivee: str) -> bool:
-        for essai in range(1, ESSAIS_SAISIE + 1):
-            vues = self.regarder()       # recale la grille : centre après
-            centre = self.plateau.case(depart)
-            cible = self.plateau.case(arrivee)
-            pieces = [p for p in vues
-                      if np.hypot(p.x - centre[0], p.y - centre[1]) < PROCHE_CASE_M]
-            if not pieces:
-                print(f"  aucune pièce vue sur {depart}")
-                return False
-            piece = min(pieces, key=lambda p: np.hypot(p.x - centre[0],
-                                                       p.y - centre[1]))
-            print(f"  essai {essai} : pièce de {piece.hauteur * 100:.1f} cm "
-                  f"sur {depart} ({piece.x:+.3f}, {piece.y:+.3f})")
-            # Lever assez pour passer au-dessus des autres pièces, et vérifier
-            # départ et arrivée AVANT de prendre : le 1er décembre 2026, H7,
-            # trop près de la base, a été refusée pièce en main.
-            levee = self.regler_levee(vues, piece)
-            print(f"  levée de {levee * 100:.1f} cm pour passer au-dessus des "
-                  "autres pièces")
-            if not self.faisable((piece.x, piece.y), piece.hauteur):
-                print(f"  {depart} inaccessible pour cette pièce — rien pris")
-                return False
-            if not self.faisable(cible, piece.hauteur):
-                print(f"  {arrivee} inaccessible pour cette pièce — rien pris")
-                return False
-            if self.app.attraper(np.array([piece.x, piece.y]), None,
-                                 sommet=piece.hauteur,
-                                 ouverture=OUVERTURE_PIECE_DEG,
-                                 piece_en_place=self._verificateur(piece),
-                                 serrage=SERRAGE_PIECE_DEG):
-                break
-            # Fermée sur une tête fine, la pince ne « tient » pas pour
-            # pince_tient (presque fermée) : la caméra tranchera à la levée.
-            if self.app.serree:
-                break
-            print("  pas de serrage : on regarde à nouveau")
-        else:
-            return False
-        if not self.app.soulever(self.app.derniere_saisie):
-            print("  levée impossible")
-            return False
-        # Pièce levée : elle ne doit plus être vue sur sa case.
-        self.app._attendre_immobile()
-        image = self.app.vision.image_apres(time.monotonic())
-        if image is not None and self._verificateur(piece)(image):
-            print("  la pièce est restée sur sa case — prise manquée")
-            self.app.bras.ouvrir_pince(jusqu_a=PINCE_FERMEE + OUVERTURE_PIECE_DEG)
-            return False
-        if not self.app.deposer(*cible, hauteur_connue=True):
-            print(f"  dépose impossible : la pièce retourne sur {depart}")
-            self.app.deposer(piece.x, piece.y, hauteur_connue=True)
-            return False
-        # La détection rate parfois une pièce bien posée (1er décembre 2026,
-        # E3) : on regarde deux fois avant de conclure, et l'on ne compte
-        # comme échec que la pièce vue encore sur sa case de départ.
-        for _ in range(2):
-            pieces = self.regarder()
-            cible = self.plateau.case(arrivee)
-            if any(np.hypot(p.x - cible[0], p.y - cible[1]) < PROCHE_CASE_M
-                   for p in pieces):
-                print(f"  pièce vue sur {arrivee}, debout")
-                return True
-        print(f"  pièce non vue sur {arrivee} — à vérifier sur la photo")
-        return not any(np.hypot(p.x - piece.x, p.y - piece.y) < BOUGEE_M
-                       for p in pieces)
+                  f"{p.hauteur * 100:.1f} cm ({p.x:+.3f}, {p.y:+.3f})")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--de")
-    parser.add_argument("--vers")
-    parser.add_argument("--lister", action="store_true")
-    parser.add_argument("--coups", help="suite de coups, ex. G6-H7,F3-G4")
-    parser.add_argument("--photos", help="dossier où garder une photo par coup")
+    parser.add_argument("--lister", action="store_true",
+                        help="pièces vues (défaut)")
     parser.add_argument("--caler", action="store_true",
                         help="recaler la grille (damier vide de préférence)")
-    parser.add_argument("--poser", help="case où poser la pièce tenue")
-    parser.add_argument("--sommet", type=float, default=0.05,
-                        help="hauteur de la pièce tenue, m (avec --poser)")
     parser.add_argument("--port", default="/dev/ttyACM0")
     args = parser.parse_args()
     app = Application(argparse.Namespace(
@@ -684,30 +834,7 @@ def main():
         app.asser.demarrer()
         jeu = Echecs(app)
         jeu.recaler = args.caler
-        if args.poser:
-            jeu.poser(args.poser, args.sommet)
-        elif args.coups:
-            bilan = []
-            for i, coup in enumerate(args.coups.split(",")):
-                de, vers = coup.strip().upper().split("-")
-                print(f"=== coup {i + 1} : {de} → {vers}")
-                reussi = jeu.deplacer(de, vers)
-                bilan.append(f"{de}-{vers} {'réussi' if reussi else 'ÉCHEC'}")
-                if args.photos:
-                    import cv2
-                    image = app.vision.image_apres(time.monotonic())
-                    if image is not None:
-                        cv2.imwrite(f"{args.photos}/coup{i + 1}.jpg", image)
-                if not reussi:
-                    break
-            print("  bilan :", ", ".join(bilan))
-        elif args.lister or not (args.de and args.vers):
-            jeu.lister()
-            print("  cases accessibles (pièce de 4 cm) :", " ".join(
-                c + r for r in RANGEES for c in COLONNES
-                if jeu.faisable(jeu.plateau.case(c + r), 0.04)))
-        else:
-            jeu.deplacer(args.de, args.vers)
+        jeu.lister()
     finally:
         app.fermer()
 

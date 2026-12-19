@@ -1,0 +1,10 @@
+{
+ "date": "2026-12-17 15:16:48",
+ "note": "compensation d'affaissement en bas des prises (degr\u00e9s, axes 1 \u00e0 4), appliqu\u00e9e pendant la descente",
+ "degres": [
+  0.121,
+  -0.204,
+  -0.039,
+  -0.186
+ ]
+}

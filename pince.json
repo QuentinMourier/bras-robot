@@ -1,0 +1,43 @@
+{
+ "date": "2026-12-16 17:12:40",
+ "note": "vert : position absolue inchang\u00e9e (2 d\u00e9c. 2026) ; rose = vert + vecteur vert->rose recal\u00e9 le 16 d\u00e9c. 2026 (capuchons vus pince en l'air, 6 roulis, 3 ouvertures, face vue d\u00e9cal\u00e9e d'un rayon vers la cam\u00e9ra). L'\u00e9cart absolu commun (~8 mm le long de l'approche) vient du bras, pas de la pince : non repris.",
+ "verte_m": [
+  0.00283,
+  -0.00089,
+  -0.00675
+ ],
+ "rose_m_par_ouverture": [
+  [
+   2.12,
+   [
+    -0.01439,
+    -0.00301,
+    -0.00367
+   ]
+  ],
+  [
+   8.2,
+   [
+    -0.02163,
+    -0.00458,
+    -0.00222
+   ]
+  ],
+  [
+   13.82,
+   [
+    -0.02924,
+    -0.00456,
+    -0.00144
+   ]
+  ],
+  [
+   19.74,
+   [
+    -0.0371,
+    -0.00488,
+    -0.0021
+   ]
+  ]
+ ]
+}

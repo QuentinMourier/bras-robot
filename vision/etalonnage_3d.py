@@ -476,6 +476,15 @@ def cmd_capturer(args):
     rose = DetecteurCouleur("rose", surface_min=SURFACE_MIN_PASTILLE)
     bras = BrasServos(args.port, bavard=False)
     releves = []
+    prefixe, alternes = "p", ROULIS_ALTERNES_DEG
+    if args.ajouter:
+        # Compléter le relevé existant (autre zone) au lieu de l'écraser ; le
+        # poignet retourné d'un demi-tour sert aux échecs (apps.echecs).
+        releves = json.loads((dossier / FICHIER_RELEVE).read_text(
+            encoding="utf-8"))["points"]
+        prefixe = "q" + time.strftime("%m%d%H%M") + "_"
+        alternes = ROULIS_ALTERNES_DEG + tuple(
+            r + 180.0 for r in ROULIS_ALTERNES_DEG)
     try:
         with Camera() as camera, asservissement_pour(bras) as asser:
             # Pince ouverte de bout en bout : c'est ainsi qu'elle arrive à la
@@ -487,7 +496,7 @@ def cmd_capturer(args):
             for i, (x, y, z, angles) in enumerate(taches):
                 if angles is None:
                     asser.tourner_poignet(roulis_base + np.radians(
-                        ROULIS_ALTERNES_DEG[i % len(ROULIS_ALTERNES_DEG)]))
+                        alternes[i % len(alternes)]))
                     atteint = aller_asservi(asser, x, y, z) or (
                         revenir_au_neutre_asservi(asser)
                         and aller_asservi(asser, x, y, z))
@@ -506,7 +515,7 @@ def cmd_capturer(args):
                 image = camera.capturer()
                 verts = verte.detecter_plusieurs(image)
                 roses = rose.detecter_plusieurs(image)
-                nom = f"p{i:03d}.jpg"
+                nom = f"{prefixe}{i:03d}.jpg"
                 cv2.imwrite(str(dossier / nom), image)
                 releves.append({
                     "fichier": nom,
@@ -808,6 +817,8 @@ def construire_parseur():
                    help="hauteurs des étages, en m")
     p.add_argument("--sans-saisie", action="store_true",
                    help="sans les poses de saisie (roulis d'un quart de tour)")
+    p.add_argument("--ajouter", action="store_true",
+                   help="compléter le relevé existant au lieu de l'écraser")
     p.set_defaults(fonction=cmd_capturer)
 
     p = sous.add_parser("ajuster",

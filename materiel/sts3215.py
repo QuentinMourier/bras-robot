@@ -27,6 +27,7 @@ import serial
 # le mouvement en cours. Tant que le fichier existe, aucun mouvement ne démarre ;
 # `rm /tmp/bras-stop` réarme.
 FICHIER_STOP = "/tmp/bras-stop"
+ESSAIS_LECTURE = 3   # lecture d'un registre : 1 essai + 2 nouvelles tentatives
 
 
 def arret_demande() -> bool:
@@ -209,7 +210,12 @@ class BusServos:
 
     def lire(self, sid: int, adresse: int, taille: int) -> int:
         """Lit un registre de 1 ou 2 octets."""
-        reponse = self._transaction(sid, READ, bytes([adresse, taille]))
+        # Une réponse isolée perdue ou abîmée (parasite au démarrage de tous
+        # les moteurs) ne fait pas une panne : deux nouvelles tentatives.
+        for _ in range(ESSAIS_LECTURE):
+            reponse = self._transaction(sid, READ, bytes([adresse, taille]))
+            if reponse is not None:
+                break
         if reponse is None:
             raise ErreurServo(f"pas de réponse du servo {sid}")
         _, donnees = reponse

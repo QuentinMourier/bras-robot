@@ -390,6 +390,11 @@ class BrasServos(Bras):
         charge = abs(self.charge(AXE_PINCE))
         self._dire(f"pince fermée à {atteint:+.1f}°, charge {charge} ‰"
                    + (" — objet tenu" if self.pince_tient() else " — à vide"))
+        # Où la pince s'est arrêtée sur l'objet, avant le serrage en plus :
+        # c'est ce qui dit si elle tient quelque chose (une tête de pion
+        # l'arrête ~9° avant la fermeture ; après serrage, le mors en
+        # plastique fléchit et la position lue n'en dit plus rien).
+        return atteint
 
     def pince_tient(self) -> bool:
         """Vrai si la pince est calée sur un objet plutôt que refermée à vide.

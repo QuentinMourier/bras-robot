@@ -1,10 +1,11 @@
 {
-  "date": "2026-11-28 00:43:05",
+  "date": "2026-12-02 13:32:30",
   "note": "décalages de zéro appris par vision.etalonnage_3d, à ajouter aux zéros de materiel/etalonnage.py ; vont avec etalonnage_3d/camera.json",
   "degres": {
     "2": -2.411,
     "3": -5.838,
-    "4": 0.476,
+    "4": 3.476,
     "5": -2.395
-  }
+  },
+  "note_poignet": "3 décembre 2026 : +3° sur le poignet (4), pince vue penchée de 3° au-delà de la verticale vers la base"
 }

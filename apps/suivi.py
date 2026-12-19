@@ -181,11 +181,12 @@ PART_TETE = 1 / 3
 # Le bout des mors réel (codeurs) ne doit pas être plus bas que voulu de plus
 # de ÉCART_HAUTEUR_MAX_M au moment de serrer.
 ECART_HAUTEUR_MAX_M = 0.003
+MORS_POSE_M = 0.005        # bout des mors plus haut que voulu : posé sur la pièce
 # Dépose d'une pièce dont on connaît la hauteur : descendre là où son pied
 # touche, et pas plus de DEPASSEMENT_PIECE_M dessous. Le 1er décembre 2026,
 # le contact non senti, le bras a poussé 1 cm sous le plateau, en biais : le
 # damier a glissé.
-DEPASSEMENT_PIECE_M = 0.003
+DEPASSEMENT_PIECE_M = 0.001   # 3 mm appuyaient : la pièce pivotait dans la pince (2 décembre)
 # Avant de serrer, le bout du mors fixe (pastille verte) doit être vu à moins
 # de TOLERANCE_SERRAGE_M de sa place ; on corrige au plus de
 # CORRECTION_SERRAGE_MAX_M, mors autour de la tête : au-delà, on remonte.
@@ -336,6 +337,15 @@ class Application:
         self.angles_approche = (ANGLE_APPROCHE_PAR_DESSUS_DEG,)
         self.hauteurs_levee = HAUTEURS_LEVEE_M
         self.zone = dans_zone
+        self.distance_mors = DISTANCE_AU_MORS_FIXE_M
+        self.roulis = ROULIS_SUIVI_RAD    # roulis de la pince pour saisir
+        self.rose_fiable = True           # faux si la pince n'est pas grande ouverte
+        # Faux : placement sur la seule cinématique, sans corriger d'après la
+        # pastille (pince inclinée, capuchon vu de biais : centre faussé).
+        self.vue_pastille = True
+        self.ouverture_lacher = OUVERTURE_LACHER_DEG
+        self.recentrer = None             # (plan) -> décalage xy (m) de l'objet vu, ou None
+        self.passage_haut = False         # vrai : passer au-dessus avant la pré-saisie
 
         from vision.camera import Camera
         self.camera = Camera()
@@ -512,7 +522,7 @@ class Application:
         """
         angles = np.array(degres_vers_angles(POSTURE_SAISIE_TYPE_DEG))
         angles[0] = np.arctan2(y, x)
-        angles[4] = ROULIS_SUIVI_RAD
+        angles[4] = self.roulis
         return angles
 
     def _planifier(self, objet, direction_objet=None, nom: str = "saisie"):
@@ -582,7 +592,7 @@ class Application:
         cible = objet
         for _ in range(3):
             voulue = objet + ENFONCEMENT_M * direction_approche \
-                - DISTANCE_AU_MORS_FIXE_M * self._direction_ouverture(angles_cible)
+                - self.distance_mors * self._direction_ouverture(angles_cible)
             cible = cible + voulue - self._pastilles(angles_cible)["verte"]
             angles_cible, erreur_m = self._solution_orientee(
                 cible, direction_approche, angles_cible)
@@ -655,6 +665,31 @@ class Application:
             calmes = calmes + 1 if bouge < 0.1 else 0
             avant = maintenant
 
+    def _recentrer_sur_objet(self, plan, nom: str) -> bool:
+        """Pince en pré-saisie au-dessus de la case : la caméra mesure où est
+        vraiment l'objet, et la cible se décale d'autant. La position de la
+        case donne la visée grossière, la vue la visée fine (fou f8, tête
+        étroite, saisi de travers le 2 décembre 2026)."""
+        decalage = self.recentrer(plan)
+        if decalage is None:
+            return True
+        correction = np.array([decalage[0], decalage[1], 0.0])
+        angles_pre, _ = self._solution_orientee(
+            np.asarray(plan["pre"]) + correction, plan["direction"],
+            plan["angles_pre"])
+        angles_cible, erreur_m = self._solution_orientee(
+            np.asarray(plan["cible"]) + correction, plan["direction"],
+            plan["angles_cible"])
+        if erreur_m > 0.005 or self._posture_refusee(f"pré-{nom}", angles_pre) \
+                or self._posture_refusee(nom, angles_cible):
+            print("  recentrage impossible : visée sur la case")
+            return True
+        plan["pre"] = np.asarray(plan["pre"]) + correction
+        plan["cible"] = np.asarray(plan["cible"]) + correction
+        plan["angles_pre"], plan["angles_cible"] = angles_pre, angles_cible
+        self._aller(angles_pre)
+        return True
+
     def _corriger_par_la_vue(self, plan, nom: str = "saisie",
                              tolerer_invisible: bool = False) -> bool:
         """Correction visuelle à la pré-saisie ; met `plan` à jour. False : abandon.
@@ -668,13 +703,19 @@ class Application:
         de là, amplifierait le moindre écart d'orientation ; elle ne sert qu'à
         défaut de la verte.
         """
+        if not self.vue_pastille:
+            if nom == "saisie" and self.recentrer is not None:
+                return self._recentrer_sur_objet(plan, nom)
+            return True
         voulues = {n: p[:2] for n, p in self._pastilles(plan["angles_pre"]).items()}
         correction = np.zeros(3)
         for _ in range(ITERATIONS_VISUELLES):
             vues = self._mesurer_pastilles(plan["angles_pre"])
             n = "verte" if "verte" in vues else "rose" if vues else None
-            if tolerer_invisible and n == "rose":
-                n = None             # la rose seule trompe sous un objet tenu
+            if n == "rose" and (tolerer_invisible or not self.rose_fiable):
+                # La rose seule trompe sous un objet tenu, et pince entrouverte
+                # (étalonnée grande ouverte : 53 mm d'écart en g8, 2 décembre).
+                n = None
             if n is None:
                 if tolerer_invisible:
                     print(f"  pastilles cachées : {nom} sans plus de correction")
@@ -783,6 +824,15 @@ class Application:
             self.bras.ouvrir_pince()
         else:
             self.bras.ouvrir_pince(jusqu_a=PINCE_FERMEE + ouverture)
+        if self.passage_haut:
+            # D'abord à la verticale, en haut, déjà incliné : rejoindre la
+            # pré-saisie depuis le repos faisait passer le poignet au-delà de
+            # la verticale, au ras des pièces (dame d8, 2 décembre 2026).
+            import contextlib, io
+            with contextlib.redirect_stdout(io.StringIO()):
+                haut = self._au_dessus(plan)
+            if haut is not None:
+                self._aller(haut, tolerance_deg=4.0)
         self._aller(plan["angles_pre"])
         if not self._corriger_par_la_vue(plan):
             return False
@@ -841,6 +891,19 @@ class Application:
         if bas_reel < self.bout_voulu - ECART_HAUTEUR_MAX_M:
             print("  mors trop bas, sous la tête — pas de serrage")
             return False
+        if bas_reel > self.bout_voulu + MORS_POSE_M:
+            # Arrêté bien au-dessus : un mors s'est posé sur la pièce (g8,
+            # 2 décembre 2026 : 3,8 cm pour 2,9, cavalier projeté au serrage).
+            print("  mors posé sur la pièce — pas de serrage")
+            return False
+        if not self.vue_pastille:
+            if piece_en_place is not None:
+                self._attendre_immobile()
+                image = self.vision.image_apres(time.monotonic())
+                if image is not None and piece_en_place(image) is False:
+                    print("  la pièce a bougé — pas de serrage")
+                    return False
+            return True
         voulue = self._pastilles(plan["angles_cible"])["verte"][:2]
         cible = np.array(plan["cible"], dtype=float)
         correction = np.zeros(3)
@@ -1167,7 +1230,7 @@ class Application:
         elif not self._descendre_au_contact(plan,
                                             hauteur_inconnue=hauteur_inconnue):
             return False
-        self.bras.ouvrir_pince(de=OUVERTURE_LACHER_DEG,
+        self.bras.ouvrir_pince(de=self.ouverture_lacher,
                                vitesse=VITESSE_PINCE_LACHER)
         time.sleep(0.2)
         if chemin is not None:

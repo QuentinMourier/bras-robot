@@ -266,22 +266,32 @@ class BrasSimule(Bras):
     # ------------------------------------------------------------------
     # Pince
     # ------------------------------------------------------------------
-    def ouvrir_pince(self, de: float = None, vitesse: int = None) -> None:
-        """Ouvre la pince, de `de` degrés seulement si donné (voir BrasServos).
+    def ouvrir_pince(self, de: float = None, vitesse: int = None,
+                     jusqu_a: float = None) -> None:
+        """Ouvre la pince, de `de` degrés seulement si donné, jusqu'à
+        `jusqu_a` (degrés servo) si donné (voir BrasServos).
 
         Rien ne peut la gêner en simulation, et la vitesse n'y change rien.
         """
         self._degres[AXE_PINCE] = PINCE_OUVERTE if de is None \
             else min(PINCE_OUVERTE, self._degres[AXE_PINCE] + de)
+        if jusqu_a is not None:
+            self._degres[AXE_PINCE] = min(PINCE_OUVERTE, jusqu_a)
         self.trajectoire.append(dict(self._degres))
         self._dire(f"pince ouverte à {self._degres[AXE_PINCE]:+.1f}°")
 
-    def fermer_pince(self) -> None:
-        """Ferme la pince, qui va toujours jusqu'au bout faute d'objet."""
-        self._degres[AXE_PINCE] = PINCE_FERMEE
+    # Une pièce d'échecs simulée : la pince s'arrête sur une tête de pion
+    # (mesuré : ~9° avant la fermeture), pour que la prise puisse « réussir ».
+    TETE_SIMULEE_DEG = 9.0
+
+    def fermer_pince(self, serrage: float = 0.0) -> float:
+        """Ferme la pince ; elle s'arrête sur une tête de pièce simulée.
+        Rend l'angle où elle s'est arrêtée (voir BrasServos)."""
+        atteint = PINCE_FERMEE + self.TETE_SIMULEE_DEG
+        self._degres[AXE_PINCE] = atteint - serrage
         self.trajectoire.append(dict(self._degres))
-        self._dire(f"pince fermée à {PINCE_FERMEE:+.1f}° — à vide "
-                   "(la simulation ne contient aucun objet)")
+        self._dire(f"pince fermée à {atteint:+.1f}° (pièce simulée)")
+        return atteint
 
     def pince_tient(self) -> bool:
         """Toujours False : il n'y a rien à tenir dans cette simulation."""

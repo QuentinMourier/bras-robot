@@ -29,14 +29,17 @@ class Bras(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def ouvrir_pince(self, de: float = None, vitesse: int = None) -> None:
-        """Ouvre la pince (mâchoire mobile, joint 'gripper') : complètement, ou
-        de `de` degrés depuis sa position ; `vitesse` en pas/s du servo."""
+    def ouvrir_pince(self, de: float = None, vitesse: int = None,
+                     jusqu_a: float = None) -> None:
+        """Ouvre la pince (mâchoire mobile, joint 'gripper') : complètement, de
+        `de` degrés depuis sa position, ou jusqu'à `jusqu_a` (degrés servo) ;
+        `vitesse` en pas/s du servo."""
         raise NotImplementedError
 
     @abstractmethod
-    def fermer_pince(self) -> None:
-        """Ferme complètement la pince."""
+    def fermer_pince(self, serrage: float = 0.0) -> float:
+        """Ferme la pince jusqu'à ce qu'elle cale (sur un objet ou fermée),
+        puis serre de `serrage` degrés de plus ; rend l'angle de calage."""
         raise NotImplementedError
 
     @abstractmethod

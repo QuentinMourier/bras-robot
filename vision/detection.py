@@ -178,3 +178,31 @@ if __name__ == "__main__":
 
     print("\nLa tache ronde doit être marquée « non allongé » : son angle\n"
           "n'a pas de sens, et s'en servir ferait pivoter la pince au hasard.")
+
+
+def chercher_capuchon(masque, u0: float, v0: float,
+                      rayon: int = 45, aire_min: int = 6):
+    """Capuchon de pince cherché là où on sait qu'il est : dans un carré de
+    `rayon` pixels autour de (u0, v0) de `masque` (pixels de sa couleur,
+    vision.couleurs : les seuils HSV fixes le confondaient avec les cases
+    foncées). Une fermeture bouche les reflets dans le capuchon. Rend
+    (u, v, aire) du centre de la meilleure tache, ou None."""
+    import cv2
+    h, w = masque.shape[:2]
+    x0, y0 = max(int(u0) - rayon, 0), max(int(v0) - rayon, 0)
+    x1, y1 = min(int(u0) + rayon + 1, w), min(int(v0) + rayon + 1, h)
+    if x1 <= x0 or y1 <= y0:
+        return None
+    zone = cv2.morphologyEx((masque[y0:y1, x0:x1] > 0).astype(np.uint8) * 255,
+                            cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    n, etiquettes, stats, centres = cv2.connectedComponentsWithStats(zone)
+    meilleur, score_max = None, 0.0
+    for i in range(1, n):
+        aire = int(stats[i, cv2.CC_STAT_AREA])
+        if aire < aire_min:
+            continue
+        u, v = centres[i][0] + x0, centres[i][1] + y0
+        score = aire / (1.0 + np.hypot(u - u0, v - v0) / rayon)
+        if score > score_max:
+            meilleur, score_max = (float(u), float(v), aire), score
+    return meilleur

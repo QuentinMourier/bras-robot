@@ -70,6 +70,8 @@ CHARGE_MAX = 400            # pour-mille, comme BrasServos
 VITESSE_CART_M_S = 0.15     # m/s, vitesse de la pince dans l'espace
 ACCEL_CART_M_S2 = 0.35      # m/s2, rampe correspondante
 MARGE_VITESSE = 1.35        # le servo vise un peu au-dela du profil
+CONSTANTE_ARRIVEE_S = 0.12  # s, fin de mouvement en exponentielle (> 1/FREQUENCE)
+VITESSE_MAINTIEN_DEG_S = 6.0  # vitesse servo bras à l'arrêt (rattrapage, compensation)
 VITESSE_SERVO_MINI = 8      # pas/s : 0 signifierait « vitesse maximale »
 # La loi de freinage suppose que la décélération demandée est réalisable. Elle
 # ne l'est pas toujours : passée par la jacobienne et amortie, elle se heurte
@@ -109,17 +111,20 @@ class SortieServos:
         return {sid: pas_en_degres(self.bus.lire(sid, ADR_POS, 2))
                 for sid in AXES_BRAS}
 
-    def ecrire(self, consignes_deg: dict, vitesses_deg_s: dict = None) -> None:
+    def ecrire(self, consignes_deg: dict, vitesses_deg_s: dict = None,
+               plancher_deg_s: float = 0.0) -> None:
         if vitesses_deg_s is None:
             self.bus.positions_groupe({sid: degres_en_pas(deg)
                                        for sid, deg in consignes_deg.items()})
             return
         # Vitesse servo = vitesse du profil, majoree d'une marge : le servo doit
         # etre encore en mouvement quand la consigne suivante arrive, sans pour
-        # autant devancer le profil.
+        # autant devancer le profil. `plancher_deg_s` : à l'arrêt, une vitesse
+        # nulle laissait le servo rattraper son retard à 0,7 deg/s (8 pas/s).
+        plancher = max(VITESSE_SERVO_MINI, plancher_deg_s * RESOLUTION / 360.0)
         self.bus.consignes_groupe({
             sid: (degres_en_pas(deg),
-                  max(VITESSE_SERVO_MINI,
+                  max(plancher,
                       abs(vitesses_deg_s.get(sid, 0.0)) * MARGE_VITESSE
                       * RESOLUTION / 360.0))
             for sid, deg in consignes_deg.items()})
@@ -138,7 +143,8 @@ class SortieSimulee:
     def positions(self) -> dict:
         return self.bras.degres_servo(AXES_BRAS)
 
-    def ecrire(self, consignes_deg: dict, vitesses_deg_s: dict = None) -> None:
+    def ecrire(self, consignes_deg: dict, vitesses_deg_s: dict = None,
+               plancher_deg_s: float = 0.0) -> None:
         self.bras._degres.update(consignes_deg)
         self.journal.append(dict(consignes_deg))
 
@@ -157,8 +163,15 @@ def vitesse_d_approche(ecart: float, vitesse_max: float, accel_max: float) -> fl
     la respectant, on arrive à vitesse nulle sans jamais dépasser — donc sans
     le demi-tour qui suit tout dépassement, et qui est un à-coup de plus.
     """
-    return float(np.clip(np.sign(ecart) * np.sqrt(2 * accel_max * abs(ecart)),
-                         -vitesse_max, vitesse_max))
+    # Tout près du but, la vitesse décroît en proportion de l'écart (constante
+    # de temps CONSTANTE_ARRIVEE_S) au lieu de la racine : la racine, de pente
+    # infinie en zéro, faisait osciller la consigne autour du but à chaque
+    # cycle (sauts d'accélération de 400 deg/s², mesuré en simulation le
+    # 2 décembre 2026) — le bras tremblait à la pose et une pièce est tombée.
+    # Les deux lois se raccordent sans saut quand sqrt(2.a.d) = d/T.
+    vitesse = min(np.sqrt(2 * accel_max * abs(ecart)),
+                  abs(ecart) / CONSTANTE_ARRIVEE_S)
+    return float(np.clip(np.sign(ecart) * vitesse, -vitesse_max, vitesse_max))
 
 
 class Profil:
@@ -237,12 +250,23 @@ class Asservissement:
         self._cible_xyz = None
         self._posture_sure = posture_sure(self._angles_but)[0]
 
+        # Trajectoire calculée d'avance (materiel.trajectoire) : une posture
+        # par cycle, jouée telle quelle ; None hors lecture.
+        self._trajectoire = None
+        self._indice = 0
+        # Vitesse servo minimale bras à l'arrêt : de quoi rattraper vite un
+        # reste de retard ou une compensation (voir `tenir`).
+        self.vitesse_maintien = VITESSE_MAINTIEN_DEG_S
+
         self._verrou = threading.Lock()
         self._fil = None
         self._tourne = False
         self.motif_arret = None
         self.cycles = 0
         self.retards = 0          # cycles n'ayant pas tenu la cadence
+        # Plus forte charge lue par axe depuis la dernière remise à zéro
+        # (pour régler les vitesses : voir materiel.trajectoire).
+        self.charges_pic = {sid: 0 for sid in AXES_BRAS}
 
     # -- pilotage ------------------------------------------------------
     def viser(self, x: float, y: float, z: float) -> None:
@@ -253,13 +277,44 @@ class Asservissement:
         au pire viser trop haut, jamais s'écraser sur la table.
         """
         with self._verrou:
+            self._trajectoire = None
             self._cible_xyz = np.array([x, y, max(z, self.z_mini)], dtype=float)
 
     def viser_angles(self, angles) -> None:
         """Fixe un but articulaire (rad), court-circuitant la cinématique."""
         with self._verrou:
+            self._trajectoire = None
             self._cible_xyz = None
             self._angles_but = np.array(angles, dtype=float)
+
+    def jouer(self, trajectoire) -> None:
+        """Joue une trajectoire (n, 5) rad, une posture par cycle, à partir
+        du prochain cycle ; rend la main aussitôt. La première posture doit
+        être la consigne actuelle (à un saut près que le servo absorbe)."""
+        trajectoire = np.asarray(trajectoire, dtype=float)
+        with self._verrou:
+            self._cible_xyz = None
+            self._indice = 0
+            self._trajectoire = trajectoire
+
+    def tenir(self, angles) -> None:
+        """Consigne fixée d'un coup à `angles` (petit écart : compensation)."""
+        self.jouer(np.asarray(angles, dtype=float)[None, :])
+
+    def en_cours(self) -> bool:
+        with self._verrou:
+            return self._trajectoire is not None
+
+    def attendre_fin(self, delai: float = 30.0) -> bool:
+        """Attend la fin de la trajectoire. False si délai ou boucle arrêtée."""
+        fin = time.monotonic() + delai
+        while time.monotonic() < fin:
+            if not self._tourne:
+                return False
+            if not self.en_cours():
+                return True
+            time.sleep(self.dt / 2)
+        return False
 
     def regler_vitesse(self, articulaire: float = None,
                        cartesienne: float = None,
@@ -291,6 +346,7 @@ class Asservissement:
         with self._verrou:
             reelles = self.sortie.positions()
             self.profil.figer(reelles)
+            self._trajectoire = None
             self._cible_xyz = None
             self._angles_but = np.array(degres_vers_angles(reelles))
 
@@ -422,7 +478,37 @@ class Asservissement:
         with self._verrou:
             cible = None if self._cible_xyz is None else self._cible_xyz.copy()
             but = self._angles_but.copy()
+            trajectoire = self._trajectoire
+            indice = self._indice
 
+        if trajectoire is not None:
+            consigne = self._pas_de_trajectoire(trajectoire, indice)
+        else:
+            consigne = self._pas_de_profil(cible, but)
+        self._emettre(consigne, tour_de_charge)
+
+    def _pas_de_trajectoire(self, trajectoire, indice) -> dict:
+        """La posture suivante de la trajectoire devient la consigne."""
+        q = trajectoire[min(indice, len(trajectoire) - 1)]
+        nouvelle = angles_vers_degres(q)
+        for sid in AXES_BRAS:
+            self.profil.vitesse[sid] = \
+                (nouvelle[sid] - self.profil.consigne[sid]) / self.dt
+        self.profil.consigne.update(nouvelle)
+        with self._verrou:
+            if self._trajectoire is trajectoire:
+                self._indice += 1
+                if self._indice >= len(trajectoire):
+                    # Fin : la boucle tient la dernière posture.
+                    self._trajectoire = None
+                    self._cible_xyz = None
+                    self._angles_but = np.array(q, dtype=float)
+        if indice >= len(trajectoire) - 1:
+            for sid in AXES_BRAS:
+                self.profil.vitesse[sid] = 0.0
+        return dict(self.profil.consigne)
+
+    def _pas_de_profil(self, cible, but) -> dict:
         # Tout se calcule depuis la CONSIGNE, jamais depuis la position mesurée :
         # la consigne est lisse, la mesure est bruitée, et asservir sur du bruit
         # ferait vibrer le bras.
@@ -469,8 +555,9 @@ class Asservissement:
                     ecarts[indice], self.profil.vitesse_max * part,
                     self.profil.accel_max * part)
 
-        consigne = self.profil.appliquer(vitesses, self.dt)
+        return self.profil.appliquer(vitesses, self.dt)
 
+    def _emettre(self, consigne: dict, tour_de_charge: int) -> None:
         # Butées : dernier rempart, appliqué à ce qui part réellement sur le bus.
         bornees = {}
         for sid, degres in consigne.items():
@@ -490,13 +577,17 @@ class Asservissement:
             raise Arret(f"posture refusée : {motif}")
         self._posture_sure = sure
 
-        self.sortie.ecrire(bornees, dict(self.profil.vitesse))
+        immobile = max(abs(v) for v in self.profil.vitesse.values()) < 0.5
+        self.sortie.ecrire(bornees, dict(self.profil.vitesse),
+                           self.vitesse_maintien if immobile else 0.0)
 
         # Surveillance de charge : un axe par cycle, donc chacun toutes les
         # 100 ms à 50 Hz. Les lire tous à chaque cycle coûterait cinq
         # allers-retours et ruinerait la cadence.
         sid = AXES_BRAS[tour_de_charge]
         charge = abs(self.sortie.charge(sid))
+        if charge > self.charges_pic[sid]:
+            self.charges_pic[sid] = charge
         if charge > self.charge_max:
             raise Arret(f"charge {charge} pour mille sur l'axe {sid} "
                         f"({NOMS_ARM101[sid]}) — quelque chose bloque")
