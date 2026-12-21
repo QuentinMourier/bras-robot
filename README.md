@@ -1,4 +1,4 @@
-# SO-ARM101 robotic arm — vision-guided grasping
+# SO-ARM101 robotic arm — vision-guided grasping, and a game of chess
 
 A complete control stack for a 5-axis arm running on a Raspberry Pi 5: a serial
 driver written from scratch, inverse kinematics, hand-eye calibration, a
@@ -19,6 +19,42 @@ sont en français.)*
   kinematics turn the error into a joint command, and a 50 Hz loop holds the
   gripper 1.5 cm ahead of it.</em><br>
   <a href="https://youtube.com/shorts/wYSlx46ZlL8">▶ Full demonstration (1 min)</a>
+</p>
+
+## Playing chess against the arm
+
+You play white on a real board; the arm plays black. A single camera reads
+your move, Stockfish answers, and the arm moves the piece itself — captures
+first to the side of the board, castling included.
+
+<p align="center">
+  <img src="media/echecs-detection-coup.png" alt="Move e2-e4 detected: before, after, changed pixels" width="760">
+</p>
+
+- **Board:** OpenCV finds the 7×7 inner corners, a homography extends the grid,
+  and the calibrated camera model turns every square into a point in the arm's
+  frame (`apps/echecs.py`).
+- **Your move:** every pixel is classified by colour relative to the board
+  itself, so lighting does not matter (`vision/couleurs.py`). For each legal
+  move the expected scene is drawn from 3D piece silhouettes and compared with
+  the photo, plus the pixels that actually changed before/after. 27/27 moves
+  recognised on a regression set of real photos, castling and captures included
+  (`apps/partie.py`, `coup_dessine`).
+- **Answer:** Stockfish (python-chess, UCI) analyses 1 s with 8 candidates;
+  the arm plays the best one it can physically execute without hitting a
+  neighbour.
+- **Grasp:** exact inverse kinematics (Newton on a square 4×4 system, ~2 ms).
+  Just before closing, the gripper is located in the image — fingers and
+  coloured caps, even partly hidden — and the jaws close only if the piece is
+  centred within 1.5 mm (3.5 mm for knights). The measured offset is learned
+  per square for the next grasp.
+- **Place:** encoders cannot feel contact, so the piece is lowered slowly below
+  its computed height with a compliant servo, then released.
+
+<p align="center">
+  <img src="media/echecs-pince.png" alt="Gripper located in the image above a pawn" width="300"><br>
+  <em>Jaw check before closing: fitted fingers and caps (white, green, pink),
+  and the piece centre measured before the descent (yellow cross).</em>
 </p>
 
 ---
@@ -129,8 +165,8 @@ fixed a framing problem without touching the camera.
 homography, reported 6.5 mm of error, but on the very points used to fit it;
 cross-validation gave **9.8 mm**. And the parallax from an object 3 cm below the
 calibrated plane was **27 to 30 mm**. The 3D camera model that replaced it,
-collected automatically, now gives a **1.4 mm** cross-validated median (90 % of
-points under 3.1 mm), whatever the object's height.
+collected automatically, now gives a **1.97 mm** cross-validated median (90 % of
+points under 4.2 mm, 196 points), whatever the object's height.
 
 **Joint zeros assumed, not measured.** Each axis's zero was derived from the
 middle of its travel, assuming the URDF symmetric. Calibration now measures

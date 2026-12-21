@@ -20,3 +20,4 @@ pyserial==3.5         # la seule dépendance du pilote des servos
 opencv-python==5.0.0.93   # seuillage, homographie, RANSAC
 matplotlib==3.11.1    # tracés et animations de la simulation
 pillow==11.1.0        # écriture des GIF animés
+chess==1.11.2         # règles, coups légaux, dialogue UCI avec Stockfish (apt install stockfish)

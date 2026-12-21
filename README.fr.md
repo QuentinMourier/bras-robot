@@ -133,8 +133,8 @@ pointée à la main, affichait 6,5 mm d'erreur, mais sur les points mêmes qui
 avaient servi à l'ajuster ; en validation croisée, c'était **9,8 mm**. Et la
 parallaxe d'un objet 3 cm plus bas que le plan étalonné valait **27 à 30 mm**.
 Le modèle de caméra 3D qui l'a remplacé, relevé automatiquement, donne
-aujourd'hui **1,4 mm** de médiane en validation croisée (90 % des points sous
-3,1 mm), quelle que soit la hauteur de l'objet.
+aujourd'hui **1,97 mm** de médiane en validation croisée (90 % des points sous
+4,2 mm, 196 points), quelle que soit la hauteur de l'objet.
 
 **Des zéros d'articulation supposés, pas mesurés.** Le zéro de chaque axe était
 déduit du milieu de sa course, en supposant l'URDF symétrique. L'étalonnage les
@@ -243,9 +243,12 @@ venv/bin/python -m vision.objets "glue stick"   # ce que voit YOLOE, hauteur com
 
 ### Jouer aux échecs contre le bras
 
-Le bras a les blancs (rangées 1 et 2, loin de sa base : il les atteint
-toutes) ; tu joues les noirs, de ton côté. Damier scotché, une fois pour
-toutes :
+<p align="center">
+  <img src="media/echecs-detection-coup.png" alt="Coup e2-e4 détecté : avant, après, pixels changés" width="760">
+</p>
+
+Tu joues les blancs ; le bras a les noirs (rangées 7 et 8, près de sa base ;
+`--bras blancs` pour l'inverse). Damier scotché, une fois pour toutes :
 
 ```bash
 sudo apt install stockfish
@@ -255,9 +258,14 @@ venv/bin/python -m apps.partie                  # jouer
 ```
 
 Pendant la partie, le bras attend pince dressée, hors du champ. Joue ton coup :
-la caméra voit ta main passer, attend qu'elle soit repartie, compare les cases
-avant/après et en déduit le coup légal joué. En cas de doute, il te demande de
-le taper (`e7e5`) ; tu peux aussi le taper d'emblée. `q` arrête. Les pièces
+pour chaque coup légal, la caméra dessine la scène attendue (silhouettes 3D
+des pièces, classes de couleur insensibles à la lumière) et la compare à la
+photo, en tenant compte des pixels changés avant/après : le roque est reconnu
+malgré la vue en enfilade. En cas de doute, il te demande de taper le coup
+(`e2e4`) ; tu peux aussi le taper d'emblée. `q` arrête. Avant de fermer la
+pince, une photo retrouve la pince entière dans l'image (doigts et capuchons,
+même cachés) : il ne serre que si la pièce est centrée à 1,5 mm près (3,5 mm
+pour un cavalier). Les pièces
 qu'il prend vont au cimetière, hors du damier (six places : il te demande de le
 vider quand il est plein). Une étape qu'il ne sait pas faire (case collée à sa
 base, promotion), il te demande de la faire à la main.
