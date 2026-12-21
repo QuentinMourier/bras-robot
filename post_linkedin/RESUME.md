@@ -69,14 +69,14 @@ Le capuchon vert est sur le mors fixe, le rose sur le mors mobile. Ils servent �
 | Garde-fou de posture | 59 µs par cycle | `README.md:144` | non revérifié |
 | Erreur mécanique du bras, avant correction | médiane **8,1 mm**, max 12,5 mm, 61 entrées (case × inclinaison). Apprise et compensée | `carte_bras.json` (recompté) | ✅ vérifié |
 | Garde de centrage avant fermeture | 1,5 mm en travers (cavalier 3,5 mm), 5 mm le long | `apps/partie.py:146-157` | ✅ |
-| Détection du coup humain | **27/27** coups reconnus sur une régression de photos réelles avant/après (dont roque et prises), marge du gagnant ×1,4 à ×1,8 par rapport à l'ancienne méthode | script `regr.py` (scratchpad de session, **non commité**), relancé le 20/12 | ✅ vérifié, mais petit échantillon |
+| Détection du coup humain | **27/27** coups reconnus sur une régression de photos réelles avant/après (une seule partie, celle qui a servi à régler la méthode ; **ni roque ni prise** parmi ces 27 coups), marge du gagnant ×1,4 à ×1,8 par rapport à l'ancienne méthode | script `regr.py` (scratchpad de session, **non commité**), relancé le 20/12 | ✅ vérifié, mais c'est un test de non-régression, pas une précision sur des données neuves |
 | Détection en direct sur les bancs | 33/35 (17-19 déc., code en cours de modification) | journaux `det*/log` (scratchpad) | ⚠️ journaux de développement, pas un banc propre |
 | Classification des couleurs | pièces noires 98-99 %, blanches 99 %, capuchon vert 95 %, rose 92 %, à luminosité ×0,5 à ×1,5 | docstring `vision/couleurs.py:17-21` | non revérifié (mesure écrite) |
 | Taux de réussite des saisies | Dans les journaux du 17-19 déc. : 50 pièces serrées sur 59 étapes (85 %), dont 38 au premier essai ; 9 abandons | journaux `det*`, `roq*`, `prise1`, `partie.log` (scratchpad) | ⚠️ **non vérifié comme métrique** : code modifié entre les essais. Un vrai taux demande une partie complète enregistrée avec le code figé |
 | Temps par coup du bras | 20-24 s pour un coup simple ; 43-70 s pour une prise, un roque ou un passage par une case relais | journaux du 17 déc. (`deplacer1.log`, `partie.log`, `roq3/log`, `prise1/log`) | ⚠️ partiel : peu de coups, mesures faites avant certains réglages |
 | Réflexion de Stockfish | 1 s par coup, 8 candidats | `apps/partie.py:211`, `:220` | ✅ |
 
-**À dire dans le post :** IK exacte en ~2 ms, calibration caméra-bras à ~2 mm (contre 9,8 mm au départ), boucle à 50 Hz, détection 27/27 sur la régression.
+**À dire dans le post :** IK exacte en ~2 ms, calibration caméra-bras à ~2 mm (contre 9,8 mm au départ), boucle à 50 Hz, détection 27/27 sur les photos d'une partie (à présenter comme test de non-régression).
 **À ne pas annoncer :** « 231 µs » pour les échecs (c'est un autre solveur), « 9,8 mm » comme précision actuelle, un taux de réussite des saisies.
 
 ---
@@ -110,7 +110,7 @@ Le capuchon vert est sur le mors fixe, le rose sur le mors mobile. Ils servent �
    - Sources : `vision/couleurs.py:1-21`, `apps/echecs.py:195-199`.
 3. **Détecter le coup humain, y compris le roque.**
    - Problème : vue en enfilade, des pièces en cachent d'autres, et la première méthode (changement par case, plusieurs détecteurs) lisait h8f8 au lieu du roque. Plusieurs systèmes coexistaient.
-   - Solution : une seule méthode. Dessin de la scène attendue pour chaque coup légal, plus les pixels réellement changés avant/après. Résultat : 27/27 sur la régression.
+   - Solution : une seule méthode. Dessin de la scène attendue pour chaque coup légal, plus les pixels réellement changés avant/après. Résultat : 27/27 sur la régression, qui ne contient pas de roque ; le roque a été vérifié à part, sur quelques photos.
    - Source : commit `706a961`.
 4. **Pions pincés puis catapultés.**
    - Problème : à ~2 mm d'erreur en travers, un mors chassait le pion. Les capuchons, cachés par les pièces voisines, faussaient la mesure.

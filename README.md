@@ -35,11 +35,12 @@ first to the side of the board, castling included.
   and the calibrated camera model turns every square into a point in the arm's
   frame (`apps/echecs.py`).
 - **Your move:** every pixel is classified by colour relative to the board
-  itself, so lighting does not matter (`vision/couleurs.py`). For each legal
+  itself, which makes it less sensitive to lighting (`vision/couleurs.py`). For each legal
   move the expected scene is drawn from 3D piece silhouettes and compared with
   the photo, plus the pixels that actually changed before/after. 27/27 moves
-  recognised on a regression set of real photos, castling and captures included
-  (`apps/partie.py`, `coup_dessine`).
+  recognised on photos from a single game, the one the method was tuned on; it
+  contains no castling and no capture, so this is a regression check, not an
+  accuracy figure (`apps/partie.py`, `coup_dessine`).
 - **Answer:** Stockfish (python-chess, UCI) analyses 1 s with 8 candidates;
   the arm plays the best one it can physically execute without hitting a
   neighbour.
